@@ -124,6 +124,7 @@ The 4 antenna patches (gold squares) must be positioned at the **top** of the en
 - **Zone Shapes**: Each zone is a rectangle or a polygon of up to 8 corners, so zones can follow the walls on a corner mount
 - **Multi-Target Tracking**: Track up to 3 simultaneous targets with X/Y positions
 - **Zone Types**: Detection (inclusion), Filter (exclusion), and Interference (false positive filtering)
+- **Still Hold**: Keeps presence on for people who sit still after the LD2450 loses them (off by default, see [Still Hold](#still-hold))
 - **Room Boundary**: Ignore targets outside your room's outline (up to 8 corners), without using a zone
 - **Zigbee Router Mode**: Stable connection that also extends your Zigbee mesh
 - **Wireless Updates (OTA)**: Update the firmware from the Zigbee2MQTT OTA tab, no USB needed (v1.2.0+, see [OTA Updates](#ota-updates-via-zigbee2mqtt))
@@ -247,6 +248,8 @@ Once properly configured, the sensor exposes the following entities in Zigbee2MQ
 | `moving_target` | Moving target detected by LD2410C |
 | `static_target` | Static target detected by LD2410C |
 | `ld2450_target_count` | Number of active targets (0-3) |
+| `still_hold_active` | Presence is being kept on by [Still Hold](#still-hold) |
+| `ld2410_raw_state`, `ld2410_raw_*_energy`, `ld2410_raw_static_distance` | Raw LD2410C readings, only while `ld2410_diagnostics` is on |
 
 ### Zone Detection
 
@@ -354,26 +357,54 @@ During development and testing, I discovered that the LD2450 was causing interfe
 
 **Solution implemented:** The LD2410C presence is only reported if the LD2450 has also detected at least one target. This cross-validation approach significantly reduces false positives while maintaining reliable detection.
 
+It also makes `occupancy_ld2410` depend on the LD2450, which can lose people who sit still. That is what [Still Hold](#still-hold) is for.
+
 ## Still Hold
 
 Since firmware v1.4.0. Off by default.
 
-The cross-check has a downside: the LD2450 tracks movement, so it can lose someone who sits still. Its target can also slide or drift from a person to a stronger reflector nearby, such as a running 3D printer in an Interference zone. The target count then drops to 0, the LD2410C is ignored, and `occupancy_ld2410` turns off with somebody still in the room.
+### Why I Added It
 
-Set `still_hold` to a number of seconds (180 is a good start) to keep presence on in these cases:
+The lights kept turning off on people who were still in the room. Someone would be sitting at a desk, or two people would be sitting together and one would leave, and whoever stayed ended up in the dark.
 
-- **You walk out**: nothing changes. The sensor saw you get up and leave, so `occupancy_ld2410` clears after the normal `occupancy_delay`.
-- **The LD2450 loses you while you sit still, or its target moves from you into an Interference zone**: presence stays on until it sees you again, for at most `still_hold` seconds, followed by the normal `occupancy_delay`.
-- **Two people sit there, the LD2450 only shows one of them, and that one leaves**: presence stays on for the other one, for as long as described above. This also works when the two get so close that the LD2450 shows them as one target, as long as it saw them as two before.
-- **The room is empty**: nothing changes. Still Hold only extends presence that is already on, it never turns it on.
+The cause is the cross-check above. The LD2450 tracks movement, so it can lose someone who sits still. Its target can also slide or drift from a person to a stronger reflector nearby, such as a 3D printer running in an Interference zone, and it can show two people who are close together as one target. Once the target count drops to 0, the LD2410C is ignored, and `occupancy_ld2410` turns off when `occupancy_delay` runs out. Turning up `static_sensitivity` doesn't help, because it only affects the LD2410C.
 
-Somebody counts as sitting still after about 10 seconds in the same spot, or 2 seconds when they return to a spot they just used. If you leave in a way the LD2450 can't tell apart from this, presence can stay on for up to `still_hold` + `occupancy_delay` seconds. For example when your seat is within a metre of the door, when you walk very slowly, when you go straight from your seat into an Interference zone and don't come out again, or when the LD2450 didn't see one of several people leave.
+### What It Helps With
+
+Set `still_hold` to a number of seconds and presence stays on when:
+
+- the LD2450 loses you while you sit still
+- its target moves from you into an Interference zone
+- two people sit there, the LD2450 only shows one of them, and that one leaves
+
+The last one also works when the two got so close that they became one target, as long as the LD2450 showed them as two before that. All three need `still_hold` above 0. At 0 the sensor decides presence as it did before v1.4.0.
+
+Presence then stays on until the LD2450 sees the person again, for at most `still_hold` seconds, followed by the normal `occupancy_delay`. While somebody else is still in view, those seconds don't start counting yet.
+
+180 is a good start. In my own test, at a desk in a room with a running 3D printer, the LD2450 once lost me for 199 seconds, so use 300 if presence still drops while you sit there.
+
+If you walk out, the LD2450 sees you get up and leave, and `occupancy_ld2410` clears after `occupancy_delay` as before. Still Hold only extends presence that is already on, so it can't turn presence on in an empty room.
+
+### Limits
+
+Somebody counts as sitting still after about 10 seconds in the same spot, or 2 seconds when they return to a spot they just used. Two people the LD2450 has only ever shown as one target count as one person.
+
+Presence can stay on for up to `still_hold` + `occupancy_delay` seconds after you leave if the LD2450 can't tell that you left. That can happen when:
+
+- your seat is within a metre of the door
+- you walk very slowly
+- you go straight from your seat into an Interference zone and don't come out again
+- the LD2450 didn't see one of several people leave
+
+### Settings and Troubleshooting
 
 `still_hold` is saved on the sensor. While it is on, `still_hold_active` shows when presence is being held (`static_target` is on as well). It doesn't affect the LD2450 entities.
 
 To see what the LD2410C detects by itself, before the cross-check and cooldowns, turn on `ld2410_diagnostics`. It fills the `ld2410_raw_*` entities every 5 seconds and turns itself off when the sensor restarts.
 
 Zigbee attributes: `0x000B` (`still_hold`, uint16) and `0x000C` (`ld2410_diagnostics`, bool) on the Config cluster `0xFDCD`, endpoint 1; `0xF003` (`still_hold_active`, bool) and `0xF004` (raw reading, uint32) on the Occupancy cluster, endpoint 2.
+
+How it works inside, how it was tested and what I tried and dropped is in [docs/STILL_HOLD_NOTES.md](docs/STILL_HOLD_NOTES.md).
 
 ---
 

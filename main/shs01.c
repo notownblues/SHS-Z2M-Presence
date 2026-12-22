@@ -848,6 +848,14 @@ static bool shs_hold_is_active(void) {
     return active;
 }
 
+static bool shs_hold_only_strays(void) {
+    if (!shs_hold_mutex) return false;
+    xSemaphoreTake(shs_hold_mutex, portMAX_DELAY);
+    bool strays = presence_hold_only_strays(&shs_hold, (uint32_t)(esp_timer_get_time() / 1000));
+    xSemaphoreGive(shs_hold_mutex);
+    return strays;
+}
+
 /* ============================================================================
  * LD2410 CALLBACKS - Update Zigbee attributes on sensor changes
  * ============================================================================ */
@@ -898,6 +906,11 @@ static void shs_on_state_change(const ld2410_state_t *state) {
         holding = shs_occupancy_state && shs_hold_is_active();
         raw_moving = false;
         raw_static = holding;
+    } else if (!shs_occupancy_state && shs_hold_only_strays()) {
+        /* Empty room, and the dot of a machine slipped out of its interference zone. Wait
+         * until it behaves like a person. Also part of still hold, so off by default. */
+        raw_moving = false;
+        raw_static = false;
     }
 
     if (holding != shs_still_hold_active &&

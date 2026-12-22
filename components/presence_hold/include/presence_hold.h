@@ -92,6 +92,10 @@ typedef struct {
     uint32_t lost_ms;                       /* With lost: since */
     uint32_t others[PRESENCE_HOLD_MAX_TARGETS - 1];  /* With lost: dots of other people who
                                              * were in view at that moment, 0 = none */
+    bool     interference;                  /* Visible in an interference zone */
+    bool     stray;                         /* Came out of one, may not be a person... */
+    uint32_t stray_ms;                      /* ...since */
+    int16_t  stray_x, stray_y;              /* Where it came out */
 } presence_hold_track_t;
 
 typedef struct {
@@ -104,6 +108,11 @@ typedef struct {
     uint32_t gone_dot;                      /* The last dot lost while walking... */
     uint32_t gone_ms;                       /* ...when... */
     int32_t  gone_x, gone_y;                /* ...and where */
+    bool     stray_gone;                    /* A dot in an interference zone, or a stray one,
+                                             * disappeared... */
+    uint32_t stray_gone_ms;                 /* ...at this time... */
+    uint32_t stray_since_ms;                /* ...out of the zone since... */
+    int32_t  stray_gone_x, stray_gone_y;    /* ...and was here */
     presence_hold_track_t tracks[PRESENCE_HOLD_MAX_TRACKS];
 } presence_hold_t;
 
@@ -120,6 +129,14 @@ void presence_hold_update(presence_hold_t *h, uint32_t now_ms,
 
 /** True while somebody is remembered as sitting still. Always false when off. */
 bool presence_hold_active(presence_hold_t *h, uint32_t now_ms);
+
+/**
+ * True while every target that counts came straight out of an interference zone and hasn't
+ * proved to be a person yet, by staying out for 5 s or going 1 m. The dot of a machine in
+ * there slips out of the zone now and then, which must not turn presence on in an empty
+ * room. Only meant for that: don't use it to end presence. Always false when off.
+ */
+bool presence_hold_only_strays(const presence_hold_t *h, uint32_t now_ms);
 
 #ifdef __cplusplus
 }

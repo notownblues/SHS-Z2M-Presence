@@ -72,7 +72,8 @@ static void frame(void) {
     count = 0;
     for (int i = 0; i < n; i++) count += p[i].counts;
     /* shs_on_state_change() */
-    bool raw = count > 0 || (presence && presence_hold_active(&hold, now_ms));
+    bool raw = count > 0 ? presence || !presence_hold_only_strays(&hold, now_ms)
+                         : presence && presence_hold_active(&hold, now_ms);
     if (raw) last_raw_ms = now_ms;
     presence = raw || (presence && now_ms - last_raw_ms < DELAY_MS);
 }
@@ -115,6 +116,16 @@ static double clears_after(double max_s) {
     return -1;
 }
 
+/* Seconds until presence comes on, or -1 if it is still off after max_s */
+static double comes_on_after(double max_s) {
+    uint32_t start = now_ms;
+    while (now_ms - start < max_s * 1000) {
+        frame();
+        if (presence) return (now_ms - start) / 1000.0;
+    }
+    return -1;
+}
+
 static void check(const char *what, bool ok, double value) {
     printf("  %-4s %s (%.1f)\n", ok ? "ok" : "FAIL", what, value);
     if (!ok) failures++;
@@ -124,8 +135,94 @@ static bool near(double v, double want) {
     return fabs(v - want) <= 1.5;
 }
 
+/* An empty room with a running printer, whose dot slips out of its interference zone */
+static void run_strays(uint16_t limit_s, uint32_t start_ms) {
+    double s;
+    bool ever = false;
+
+    room_reset(limit_s, start_ms);
+    printer_zone = true;
+    enter(0, 200, 1600); wait_s(600);
+    for (int i = 0; i < 20; i++) {
+        dots[0].x = -200; wait_s(3); ever |= presence;
+        dots[0].x = 200; wait_s(60); ever |= presence;
+    }
+    check("printer dot steps out for 3 s, 20 times: stays off", !ever, ever);
+
+    ever = false;
+    for (int i = 0; i < 20; i++) {
+        leave_view(0); wait_s(0.5); enter(0, -200, 1500); wait_s(1); ever |= presence;
+        leave_view(0); wait_s(0.5); enter(0, -250, 1700); wait_s(2); ever |= presence;
+        leave_view(0); wait_s(0.5); enter(0, 200, 1600); wait_s(30); ever |= presence;
+    }
+    check("...or disappears and shows up next to the zone: stays off", !ever, ever);
+
+    room_reset(limit_s, start_ms);
+    printer_zone = true;
+    enter(0, 200, 1600); wait_s(60); dots[0].x = -200;
+    s = comes_on_after(20);
+    check("a dot that stays out: comes on after 5 s", s >= 4.9 && s <= 5.3, s);
+
+    room_reset(limit_s, start_ms);
+    printer_zone = true;
+    enter(0, 200, 1600); wait_s(60); s = 0;
+    for (int i = 0; i < 40 && !presence; i++) {
+        dots[0].here = i % 5 != 4; dots[0].x = -200; frame(); s += 0.1; wait_s(0.2); s += 0.2;
+    }
+    check("...also when it flickers", presence && s <= 5.6, s);
+
+    room_reset(limit_s, start_ms);
+    printer_zone = true;
+    enter(0, 200, 1600); wait_s(60); walk(0, -120, 1600, 1.0); uint32_t out_ms = now_ms;
+    walk(0, -1200, 1700, 1.0);
+    s = (now_ms - out_ms) / 1000.0;
+    check("somebody walks out of the zone: on by the time they reach the desk", presence, s);
+
+    room_reset(limit_s, start_ms);
+    printer_zone = true;
+    enter(0, PRINTER_X, 1600); wait_s(60); enter(1, -200, 4200);
+    s = comes_on_after(5);
+    check("somebody walks in while the printer runs: on at once", s >= 0 && s <= 0.2, s);
+
+    room_reset(limit_s, start_ms);
+    printer_zone = true;
+    enter(0, 200, 1600); wait_s(60); dots[0].x = -200; wait_s(1); enter(1, -200, 4200);
+    s = comes_on_after(5);
+    check("...also with the printer dot outside the zone", s >= 0 && s <= 0.2, s);
+
+    room_reset(limit_s, start_ms);
+    printer_zone = true;
+    enter(0, PRINTER_X, 1600); wait_s(60); leave_view(0); frame(); enter(0, -1200, 1800);
+    s = comes_on_after(5);
+    check("the dot jumps from the printer to somebody 2 m away: on at once", s >= 0 && s <= 0.2, s);
+
+    room_reset(limit_s, start_ms);
+    printer_zone = true;
+    enter(0, PRINTER_X, 1600); wait_s(60); leave_view(0); wait_s(2); enter(0, -200, 1600);
+    s = comes_on_after(5);
+    check("a dot next to the zone 2 s after the printer's is gone: on at once", s >= 0 && s <= 0.2, s);
+
+    room_reset(limit_s, start_ms);
+    exclude_zone = true;
+    enter(0, 200, 1600); wait_s(60); dots[0].x = -200;
+    s = comes_on_after(5);
+    check("somebody steps out of an exclude zone: on at once", s >= 0 && s <= 0.2, s);
+
+    /* It must never end presence */
+    room_reset(limit_s, start_ms);
+    printer_zone = true;
+    enter(0, -1200, 1800); wait_s(5); walk(0, 200, 1600, 1.0); wait_s(5);
+    bool on = presence;
+    for (int i = 0; i < 100; i++) {
+        dots[0].x = i % 2 ? 200 : -200; wait_s(3); on &= presence;
+    }
+    check("presence that is on, dot goes in and out of the zone: stays on", on, on);
+}
+
 static void run_all(uint32_t start_ms) {
     double s;
+
+    run_strays(180, start_ms);
 
     room_reset(180, start_ms);
     enter(0, 0, 4000); walk(0, -1200, 1800, 1.0); wait_s(60); leave_view(0);
@@ -345,6 +442,12 @@ static void run_all(uint32_t start_ms) {
     enter(0, -1200, 1800); wait_s(60); leave_view(0);
     s = clears_after(400);
     check("off (default): clears after 30 s", near(s, 30), s);
+
+    room_reset(0, start_ms);
+    printer_zone = true;
+    enter(0, 200, 1600); wait_s(60); dots[0].x = -200;
+    s = comes_on_after(5);
+    check("off (default): a dot out of the zone turns presence on at once", s >= 0 && s <= 0.2, s);
 }
 
 /* Frames that queued up while the task was blocked all arrive with the same time */
@@ -369,12 +472,14 @@ static void run_burst(void) {
 
 /* Random input must never break the promises that hold for any input */
 static void run_random(void) {
-    bool off_ok = true, bounded = true, started = false;
+    bool off_ok = true, bounded = true, started = false, stray_ok = true;
     for (int round = 0; round < 300; round++) {
         uint16_t limit = (uint16_t)(rand() % 601);
         room_reset(limit, (uint32_t)rand() * 7u);
         uint32_t last_target = now_ms;
         bool seen = false;
+        uint32_t zone_ms = now_ms;          /* A dot in an interference zone until then */
+        bool in_zone = false;
         for (int i = 0; i < 3000; i++) {
             presence_hold_target_t p[3];
             int n = rand() % 4 == 0 ? rand() % 4 : 0;
@@ -390,6 +495,14 @@ static void run_random(void) {
             presence_hold_update(&hold, now_ms, p, n);
             last_count = n;
             seen |= n > 0;
+            if (in_zone) zone_ms = now_ms;
+            bool counted = in_zone = false;
+            for (int j = 0; j < n; j++) {
+                counted |= p[j].counts;
+                in_zone |= p[j].interference;
+            }
+            bool strays = presence_hold_only_strays(&hold, now_ms);
+            if (strays && (limit == 0 || !counted || now_ms - zone_ms > 6000)) stray_ok = false;
             bool active = presence_hold_active(&hold, now_ms);
             if (limit == 0 && active) off_ok = false;
             if (!seen && active) started = true;
@@ -399,6 +512,7 @@ static void run_random(void) {
     check("random input: never active when off", off_ok, 0);
     check("random input: never active before a target was seen", !started, 0);
     check("random input: never longer than the limit", bounded, 0);
+    check("random input: only dots from an interference zone wait, 5 s at most", stray_ok, 0);
 }
 
 /* Leaving must end presence as before, also for quick walkers and a noisy radar */

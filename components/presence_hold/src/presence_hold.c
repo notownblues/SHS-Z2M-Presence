@@ -49,6 +49,13 @@
 #define REAPPEAR_RADIUS_MM  1000    /* ...and distance is the same person */
 #define COMPANY_MS          1800000 /* Remember hidden people this long while others are in view */
 
+/* A machine's dot that slips out of its interference zone mostly goes back within 4 s and
+ * stays close to it */
+#define STRAY_MS            5000    /* Out for this long... */
+#define STRAY_MM            1000    /* ...or gone this far = a person */
+#define STRAY_GONE_MS       1000    /* A dot appearing this soon after one in the zone
+                                     * disappeared, within STRAY_MM, can be the same one */
+
 /* Coordinates are within +/-6 m, so squared distances fit in 32 bits */
 static int32_t dist2(int32_t x1, int32_t y1, int32_t x2, int32_t y2) {
     return (x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2);
@@ -147,6 +154,25 @@ static void relink(presence_hold_t *h, uint32_t dot, uint32_t new_dot) {
             if (s->others[j] == dot) s->others[j] = new_dot;
         }
     }
+}
+
+static bool is_stray(const presence_hold_track_t *t, uint32_t now_ms) {
+    return t->stray && now_ms - t->stray_ms < STRAY_MS;
+}
+
+/* Did the target just come out of an interference zone, and is it still close to there? */
+static void check_stray(presence_hold_track_t *t, const presence_hold_target_t *p, uint32_t now_ms) {
+    if (p->interference) {
+        t->stray = false;
+    } else if (t->interference) {
+        t->stray = true;
+        t->stray_ms = now_ms;
+        t->stray_x = p->x;
+        t->stray_y = p->y;
+    } else if (t->stray && dist2(p->x, p->y, t->stray_x, t->stray_y) >= sq(STRAY_MM)) {
+        t->stray = false;
+    }
+    t->interference = p->interference;
 }
 
 /* In view where it counts, long enough to be a person */
@@ -354,6 +380,7 @@ static void follow_target(presence_hold_t *h, presence_hold_track_t *t,
         t->jumped = true;
         t->jump_ms = now_ms;
     }
+    check_stray(t, p, now_ms);
 
     if (anchor_dist2(t, p->x, p->y) <= sq(STILL_RADIUS_MM)) {
         t->outside = false;
@@ -481,6 +508,13 @@ void presence_hold_update(presence_hold_t *h, uint32_t now_ms,
     for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
         if (!unmatched[i]) continue;
         presence_hold_track_t *t = &h->tracks[i];
+        if (t->interference || is_stray(t, now_ms)) {
+            h->stray_gone = true;
+            h->stray_gone_ms = now_ms;
+            h->stray_since_ms = t->interference ? now_ms : t->stray_ms;
+            h->stray_gone_x = t->history_x[0];
+            h->stray_gone_y = t->history_y[0];
+        }
         t->used = is_settled(t);
         t->vacant = !still_there(t);
         bool person = t->counts && now_ms - t->first_ms >= PERSON_MS;
@@ -505,6 +539,14 @@ void presence_hold_update(presence_hold_t *h, uint32_t now_ms,
         t->counts_ms = now_ms;
         t->born_x = targets[j].x;
         t->born_y = targets[j].y;
+        t->interference = targets[j].interference;
+        if (!t->interference && h->stray_gone && now_ms - h->stray_gone_ms <= STRAY_GONE_MS &&
+            dist2(t->born_x, t->born_y, h->stray_gone_x, h->stray_gone_y) <= sq(STRAY_MM)) {
+            t->stray = true;
+            t->stray_ms = h->stray_since_ms;
+            t->stray_x = targets[j].x;
+            t->stray_y = targets[j].y;
+        }
         if (h->gone_dot && now_ms - h->gone_ms <= REAPPEAR_MS &&
             dist2(t->born_x, t->born_y, h->gone_x, h->gone_y) <= sq(REAPPEAR_RADIUS_MM)) {
             t->dot = h->gone_dot;           /* The walker is back */
@@ -551,4 +593,16 @@ bool presence_hold_active(presence_hold_t *h, uint32_t now_ms) {
         if (!t->counts && is_settled(t) && now_ms - t->counts_ms < DECIDE_MS) return true;
     }
     return false;
+}
+
+bool presence_hold_only_strays(const presence_hold_t *h, uint32_t now_ms) {
+    if (h->limit_ms == 0) return false;
+    bool found = false;
+    for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
+        const presence_hold_track_t *t = &h->tracks[i];
+        if (!t->used || t->lost || !t->counts) continue;
+        if (!is_stray(t, now_ms)) return false;
+        found = true;
+    }
+    return found;
 }

@@ -364,9 +364,10 @@ Set `still_hold` to a number of seconds (180 is a good start) to keep presence o
 
 - **You walk out**: nothing changes. The sensor saw you get up and leave, so `occupancy_ld2410` clears after the normal `occupancy_delay`.
 - **The LD2450 loses you while you sit still, or its target moves from you into an Interference zone**: presence stays on until it sees you again, for at most `still_hold` seconds, followed by the normal `occupancy_delay`.
+- **Two people sit there, the LD2450 only shows one of them, and that one leaves**: presence stays on for the other one, for as long as described above. This also works when the two get so close that the LD2450 shows them as one target, as long as it saw them as two before.
 - **The room is empty**: nothing changes. Still Hold only extends presence that is already on, it never turns it on.
 
-Somebody counts as sitting still after about 10 seconds in the same spot, or 2 seconds when they return to a spot they just used. If you leave in a way the LD2450 can't tell apart from this, presence can stay on for up to `still_hold` + `occupancy_delay` seconds. For example when your seat is within a metre of the door, when you walk very slowly, or when you go straight from your seat into an Interference zone and don't come out again.
+Somebody counts as sitting still after about 10 seconds in the same spot, or 2 seconds when they return to a spot they just used. If you leave in a way the LD2450 can't tell apart from this, presence can stay on for up to `still_hold` + `occupancy_delay` seconds. For example when your seat is within a metre of the door, when you walk very slowly, when you go straight from your seat into an Interference zone and don't come out again, or when the LD2450 didn't see one of several people leave.
 
 `still_hold` is saved on the sensor. While it is on, `still_hold_active` shows when presence is being held (`static_target` is on as well). It doesn't affect the LD2450 entities.
 

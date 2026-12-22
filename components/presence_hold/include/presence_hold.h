@@ -19,12 +19,18 @@
  *   - gone while walking, or never sat still         -> no hold
  *   - seen again where they sat                      -> tracked again
  *   - seen getting up from there and walking off     -> hold dropped
+ *   - somebody else walks off, also from right next to them, where the radar shows two
+ *     people as one dot                              -> hold
+ *
+ * The limit starts when nobody is in view any more, if other people were in view when the
+ * radar lost somebody: one of two people can stay hidden for as long as the other is there.
  *
  * A seat somebody got up from is remembered for the same time. Back in it, they count as
  * sitting almost at once: the radar often shows a seated person for only a few seconds.
  *
- * What it can't tell apart, and holds: leaving at less than about 0.7 m/s, and walking
- * straight into an interference zone without coming out again.
+ * What it can't tell apart, and holds: leaving at less than about 0.7 m/s, walking
+ * straight into an interference zone without coming out again, and leaving while the radar
+ * shows them and somebody who walked up to them as one dot.
  *
  * Plain C without ESP-IDF dependencies, so the same code runs in test/host. Not thread
  * safe: the caller must serialize access.
@@ -79,6 +85,13 @@ typedef struct {
     int16_t  path_x[PRESENCE_HOLD_PATH], path_y[PRESENCE_HOLD_PATH];
     uint8_t  path_len;                      /* PRESENCE_HOLD_PATH + 1: went all over the place */
     bool     drawn;                         /* Has been in an interference zone since then */
+    uint32_t first_ms;                      /* When this dot appeared */
+    bool     guest;                         /* Somebody walked up to them and has no dot of
+                                             * their own any more: this one may be both */
+    uint32_t guest_ms;                      /* ...since */
+    uint32_t lost_ms;                       /* With lost: since */
+    uint32_t others[PRESENCE_HOLD_MAX_TARGETS - 1];  /* With lost: dots of other people who
+                                             * were in view at that moment, 0 = none */
 } presence_hold_track_t;
 
 typedef struct {
@@ -87,6 +100,10 @@ typedef struct {
     uint32_t last_update_ms;
     uint32_t frame_ms;                      /* Time of the last frame, see presence_hold.c */
     uint32_t last_dot;
+    uint32_t people[PRESENCE_HOLD_MAX_TARGETS];  /* Dots of the people in view, 0 = none */
+    uint32_t gone_dot;                      /* The last dot lost while walking... */
+    uint32_t gone_ms;                       /* ...when... */
+    int32_t  gone_x, gone_y;                /* ...and where */
     presence_hold_track_t tracks[PRESENCE_HOLD_MAX_TRACKS];
 } presence_hold_t;
 

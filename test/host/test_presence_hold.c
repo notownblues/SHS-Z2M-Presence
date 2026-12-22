@@ -264,6 +264,52 @@ static void run_all(uint32_t start_ms) {
     s = clears_after(400);
     check("two people, both walk out: clears after 30 s", near(s, 30), s);
 
+    /* Two people, one walks past the other. The radar shows them as one dot from there on */
+    room_reset(180, start_ms);
+    enter(0, -1200, 1800); enter(1, 600, 1900); wait_s(60);
+    walk(1, -700, 1800, 1.0); leave_view(0); walk(1, 0, 300, 1.0); leave_view(1);
+    s = clears_after(400);
+    check("the seated one disappears as the other walks past: held", near(s, 210), s);
+
+    room_reset(180, start_ms);
+    enter(0, -1200, 1800); enter(1, 600, 1900); wait_s(60);
+    walk(1, -700, 1800, 1.0); leave_view(1); wait_s(0.5); walk(0, 0, 300, 1.0); leave_view(0);
+    s = clears_after(400);
+    check("...or the seated one's dot goes along with the other: held", s > 205 && s < 214, s);
+
+    room_reset(180, start_ms);
+    enter(0, -1200, 1800); enter(1, 600, 1900); wait_s(60);
+    walk(1, -700, 1800, 1.0); leave_view(0); leave_view(1); wait_s(0.6);
+    enter(1, -700, 1500); walk(1, 0, 300, 1.0); leave_view(1);
+    s = clears_after(400);
+    check("...or both disappear and only the other comes back: held", s > 205 && s < 214, s);
+
+    room_reset(180, start_ms);
+    enter(0, -1200, 1800); enter(1, 600, 1900); wait_s(60);
+    walk(1, -700, 1800, 1.0); leave_view(1); wait_s(20); enter(1, -300, 1700); wait_s(3);
+    walk(1, 0, 300, 1.0); leave_view(1); wait_s(20); walk(0, 0, 300, 1.0); leave_view(0);
+    s = clears_after(400);
+    check("one dot for a while, then two again, both walk out: clears after 30 s", near(s, 30), s);
+
+    room_reset(180, start_ms);
+    enter(0, -1200, 1800); enter(1, 1500, 3000); wait_s(60); leave_view(0); wait_s(900);
+    walk(1, 0, 4500, 1.0); leave_view(1);
+    s = clears_after(400);
+    check("hidden for 15 min while the other is in view, who then leaves: held", near(s, 210), s);
+
+    room_reset(180, start_ms);
+    enter(0, -1200, 1800); enter(1, 1500, 3000); wait_s(60); leave_view(0); wait_s(2400);
+    walk(1, 0, 4500, 1.0); leave_view(1);
+    s = clears_after(400);
+    check("...but not for 40 min: clears after 30 s", near(s, 30), s);
+
+    room_reset(180, start_ms);
+    enter(0, -1200, 1800); enter(1, 1500, 3000); wait_s(60); leave_view(0); wait_s(300);
+    enter(0, -1100, 1700); wait_s(1); walk(0, 0, 300, 1.0); leave_view(0); wait_s(20);
+    walk(1, 0, 4500, 1.0); leave_view(1);
+    s = clears_after(400);
+    check("hidden, then seen walking out, the other follows: clears after 30 s", near(s, 30), s);
+
     room_reset(180, start_ms);
     printer_zone = true;
     bool ever = false;

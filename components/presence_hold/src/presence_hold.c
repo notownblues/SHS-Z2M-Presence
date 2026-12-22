@@ -42,6 +42,13 @@
 #define GOT_UP_MS           1000    /* ...and staying away this long is that person */
 #define MIN_FRAME_MS        80      /* The LD2450 sends a frame every 100 ms */
 
+/* The radar shows two people close together as one dot */
+#define PERSON_MS           1000    /* In view for this long = a person, not a flicker */
+#define MERGE_RADIUS_MM     1000    /* Lost this close to somebody = merged with them */
+#define REAPPEAR_MS         2000    /* A walker's dot that comes back within this time... */
+#define REAPPEAR_RADIUS_MM  1000    /* ...and distance is the same person */
+#define COMPANY_MS          1800000 /* Remember hidden people this long while others are in view */
+
 /* Coordinates are within +/-6 m, so squared distances fit in 32 bits */
 static int32_t dist2(int32_t x1, int32_t y1, int32_t x2, int32_t y2) {
     return (x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2);
@@ -115,6 +122,7 @@ static bool walked_away(const presence_hold_track_t *t) {
 /* The target stopped counting. Is the person still sitting there? */
 static bool still_there(const presence_hold_track_t *t) {
     if (!is_settled(t)) return false;
+    if (t->guest) return true;              /* One of the two is */
     return just_jumped(t) || (!walked_away(t) && !faster_than(t, WALK_SPEED_MM_S));
 }
 
@@ -132,8 +140,89 @@ static void vacate(presence_hold_t *h, const presence_hold_track_t *t) {
 /* The person remembered as one dot is being seen as another one */
 static void relink(presence_hold_t *h, uint32_t dot, uint32_t new_dot) {
     for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
-        if (h->tracks[i].used && h->tracks[i].lost && h->tracks[i].dot == dot) h->tracks[i].dot = new_dot;
+        presence_hold_track_t *s = &h->tracks[i];
+        if (!s->used || !s->lost) continue;
+        if (s->dot == dot) s->dot = new_dot;
+        for (int j = 0; j < PRESENCE_HOLD_MAX_TARGETS - 1; j++) {
+            if (s->others[j] == dot) s->others[j] = new_dot;
+        }
     }
+}
+
+/* In view where it counts, long enough to be a person */
+static bool is_person(const presence_hold_track_t *t, uint32_t now_ms) {
+    return t->used && !t->lost && t->counts && now_ms - t->first_ms >= PERSON_MS;
+}
+
+static void list_people(presence_hold_t *h, uint32_t now_ms) {
+    int n = 0;
+    memset(h->people, 0, sizeof(h->people));
+    for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS && n < PRESENCE_HOLD_MAX_TARGETS; i++) {
+        if (is_person(&h->tracks[i], now_ms)) h->people[n++] = h->tracks[i].dot;
+    }
+}
+
+/* The radar lost the person of this seat just now. Remember who else was there: their dots
+ * can't be this person, however close they come. */
+static void lose(presence_hold_t *h, presence_hold_track_t *seat, uint32_t now_ms) {
+    int n = 0;
+    seat->lost = true;
+    seat->lost_ms = now_ms;
+    memset(seat->others, 0, sizeof(seat->others));
+    /* Two people as one dot, and it left: one of them still sits here, without a dot */
+    if (seat->guest) seat->others[n++] = seat->dot;
+    for (int i = 0; i < PRESENCE_HOLD_MAX_TARGETS && n < PRESENCE_HOLD_MAX_TARGETS - 1; i++) {
+        if (h->people[i] && h->people[i] != seat->dot) seat->others[n++] = h->people[i];
+    }
+    if (seat->guest) seat->dot = ++h->last_dot;
+    seat->guest = false;
+}
+
+static bool is_other(const presence_hold_track_t *seat, const presence_hold_track_t *t) {
+    for (int i = 0; i < PRESENCE_HOLD_MAX_TARGETS - 1; i++) {
+        if (seat->others[i] == t->dot) return true;
+    }
+    return false;
+}
+
+/* A dot disappeared while its person walked. Next to somebody who sits, that is because the
+ * radar shows them as one. */
+static void lose_walker(presence_hold_t *h, const presence_hold_track_t *t, uint32_t now_ms) {
+    h->gone_dot = t->dot;
+    h->gone_ms = now_ms;
+    h->gone_x = t->history_x[0];
+    h->gone_y = t->history_y[0];
+    for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
+        presence_hold_track_t *s = &h->tracks[i];
+        if (s != t && s->used && !s->lost && s->counts && is_settled(s) &&
+            anchor_dist2(s, h->gone_x, h->gone_y) <= sq(MERGE_RADIUS_MM)) {
+            s->guest = true;
+            s->guest_ms = now_ms;
+        }
+    }
+}
+
+/* Two dots again where there was one for two people */
+static void part(presence_hold_t *h, uint32_t now_ms) {
+    for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
+        presence_hold_track_t *s = &h->tracks[i];
+        if (!s->used || s->lost || !s->guest) continue;
+        for (int j = 0; j < PRESENCE_HOLD_MAX_TRACKS; j++) {
+            const presence_hold_track_t *t = &h->tracks[j];
+            if (t != s && is_person(t, now_ms) && (int32_t)(t->counts_ms - s->guest_ms) >= 0 &&
+                anchor_dist2(s, t->born_x, t->born_y) <= sq(REAPPEAR_RADIUS_MM)) s->guest = false;
+        }
+    }
+}
+
+/* Somebody hidden who had company doesn't expire while anybody is in view */
+static bool has_company(const presence_hold_t *h, const presence_hold_track_t *seat, uint32_t now_ms) {
+    if (seat->vacant || !seat->others[0] || now_ms - seat->lost_ms >= COMPANY_MS) return false;
+    for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
+        const presence_hold_track_t *t = &h->tracks[i];
+        if (t->used && !t->lost && t->counts) return true;
+    }
+    return false;
 }
 
 /* Remember that the target came past here */
@@ -214,19 +303,22 @@ static void split(presence_hold_t *h, presence_hold_track_t *t, bool vacant, uin
     if (is_settled(t)) {
         presence_hold_track_t *seat = free_track(h, now_ms);
         *seat = *t;
-        seat->lost = true;
-        seat->vacant = vacant;
+        seat->vacant = vacant && !t->guest;
         seat->seen_ms = now_ms;
+        lose(h, seat, now_ms);
         /* After a jump the dot isn't them any more, so it says nothing about them */
         if (just_jumped(t)) t->dot = ++h->last_dot;
     }
+    t->guest = false;
     restart(t);
 }
 
 static void forget_expired(presence_hold_t *h, uint32_t now_ms) {
     for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
         presence_hold_track_t *t = &h->tracks[i];
-        if (t->used && t->lost && now_ms - t->seen_ms >= h->limit_ms) t->used = false;
+        if (!t->used || !t->lost) continue;
+        if (has_company(h, t, now_ms)) t->seen_ms = now_ms;
+        if (now_ms - t->seen_ms >= h->limit_ms) t->used = false;
     }
 }
 
@@ -310,6 +402,7 @@ static void follow_target(presence_hold_t *h, presence_hold_track_t *t,
 /* Is this visible target the person who sat there? */
 static void check_seat(presence_hold_t *h, presence_hold_track_t *seat,
                        presence_hold_track_t *t, uint32_t now_ms) {
+    if (is_other(seat, t)) return;
     if (anchor_dist2(seat, t->history_x[0], t->history_y[0]) <= sq(STILL_RADIUS_MM)) {
         /* Back where they sat: carry on from there */
         uint32_t still_ms = seat->vacant ? SETTLE_MS - RESETTLE_MS : SETTLE_MS;
@@ -349,6 +442,7 @@ void presence_hold_update(presence_hold_t *h, uint32_t now_ms,
     h->frame_ms = frame_ms;
 
     forget_expired(h, now_ms);
+    list_people(h, now_ms);
     bool unmatched[PRESENCE_HOLD_MAX_TRACKS];
     for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
         presence_hold_track_t *t = &h->tracks[i];
@@ -387,8 +481,12 @@ void presence_hold_update(presence_hold_t *h, uint32_t now_ms,
     for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
         if (!unmatched[i]) continue;
         presence_hold_track_t *t = &h->tracks[i];
-        t->used = t->lost = is_settled(t);
+        t->used = is_settled(t);
         t->vacant = !still_there(t);
+        bool person = t->counts && now_ms - t->first_ms >= PERSON_MS;
+        if (person && t->vacant && !just_jumped(t) &&
+            (t->walked || faster_than(t, WALK_SPEED_MM_S))) lose_walker(h, t, now_ms);
+        if (t->used) lose(h, t, now_ms);
     }
 
     for (int j = 0; j < count; j++) {
@@ -402,20 +500,39 @@ void presence_hold_update(presence_hold_t *h, uint32_t now_ms,
         memset(t, 0, sizeof(*t));
         t->used = true;
         t->dot = ++h->last_dot;
+        t->first_ms = now_ms;
         t->counts = targets[j].counts;
         t->counts_ms = now_ms;
         t->born_x = targets[j].x;
         t->born_y = targets[j].y;
+        if (h->gone_dot && now_ms - h->gone_ms <= REAPPEAR_MS &&
+            dist2(t->born_x, t->born_y, h->gone_x, h->gone_y) <= sq(REAPPEAR_RADIUS_MM)) {
+            t->dot = h->gone_dot;           /* The walker is back */
+            h->gone_dot = 0;
+        }
         move_to(t, &targets[j], now_ms, frame_ms);
         restart(t);
     }
 
-    /* Is a visible target one of the people we remember? */
-    for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
-        presence_hold_track_t *seat = &h->tracks[i];
-        for (int j = 0; j < PRESENCE_HOLD_MAX_TRACKS && seat->used && seat->lost; j++) {
-            presence_hold_track_t *t = &h->tracks[j];
-            if (t->used && !t->lost && t->counts) check_seat(h, seat, t, now_ms);
+    part(h, now_ms);
+
+    /* Is a visible target one of the people we remember? Closest seat first: once it is
+     * one of them, relink() makes it somebody else to the people who were there with them. */
+    for (int j = 0; j < PRESENCE_HOLD_MAX_TRACKS; j++) {
+        presence_hold_track_t *t = &h->tracks[j];
+        if (!t->used || t->lost || !t->counts) continue;
+        bool checked[PRESENCE_HOLD_MAX_TRACKS] = {false};
+        for (;;) {
+            int best = -1;
+            for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
+                const presence_hold_track_t *s = &h->tracks[i];
+                if (checked[i] || !s->used || !s->lost) continue;
+                if (best < 0 || anchor_dist2(s, t->born_x, t->born_y) <
+                                anchor_dist2(&h->tracks[best], t->born_x, t->born_y)) best = i;
+            }
+            if (best < 0) break;
+            checked[best] = true;
+            check_seat(h, &h->tracks[best], t, now_ms);
         }
     }
 }

@@ -30,6 +30,7 @@
 #include "shs01.h"
 #include "ld2410_enhanced.h"
 #include "ld2450.h"
+#include "presence_hold.h"
 #include "ha/esp_zigbee_ha_standard.h"
 #include "zcl_utility.h"
 #include "light_driver.h"
@@ -59,6 +60,7 @@ static SemaphoreHandle_t target_data_mutex = NULL;
 #define SHS_NVS_KEY_ST_SENS     "st_sens"
 #define SHS_NVS_KEY_MV_GATE     "mv_gate"
 #define SHS_NVS_KEY_ST_GATE     "st_gate"
+#define SHS_NVS_KEY_STILL_HOLD  "still_hold"
 
 /* LD2450 zone configuration keys */
 #define SHS_NVS_KEY_ZONE_TYPE   "z_type"
@@ -114,6 +116,17 @@ static uint16_t shs_static_max_gate       = 8;
 static uint16_t shs_sens_mv_0_10          = 4;  /* Matches threshold 60: 10 - (60/10) = 4 */
 static uint16_t shs_sens_st_0_10          = 5;  /* Matches threshold 50: 10 - (50/10) = 5 */
 
+/* Still hold: how long presence is kept after the LD2450 loses someone who was sitting
+ * still. 0 = off. See presence_hold.h. The mutex guards shs_hold only. */
+static uint16_t shs_still_hold_sec        = 0;
+static bool     shs_still_hold_active     = false;  /* Presence is kept by the hold right now */
+static presence_hold_t shs_hold           = {0};
+static SemaphoreHandle_t shs_hold_mutex   = NULL;
+
+/* LD2410 diagnostics: report raw LD2410 readings (not saved, off after a restart) */
+static bool     shs_ld2410_diagnostics    = false;
+static uint32_t shs_ld2410_raw_sample     = 0;      /* Packed, see SHS_ATTR_OCC_LD2410_RAW */
+
 /* Position reporting mode - controls X/Y coordinate reporting for zone configuration */
 static bool     shs_position_reporting    = false;
 
@@ -144,6 +157,7 @@ static volatile bool shs_ota_active = false;  /* OTA download in progress - supp
 #define SHS_ZB_LOCK_TIMEOUT_MS     100    /* Timeout for Zigbee lock acquisition */
 #define SHS_ZB_CONNECTIVITY_CHECK_MS  60000  /* Check connectivity every 60s */
 #define SHS_LD2410_RESYNC_MS          60000  /* Re-report LD2410 occupancy/moving/static every 60s */
+#define SHS_LD2410_RAW_INTERVAL_MS    5000   /* Report raw LD2410 readings every 5s in diagnostics mode */
 
 /* Diagnostic counters for lock acquisition */
 static uint32_t shs_lock_success_count = 0;
@@ -371,14 +385,17 @@ static void shs_cfg_load_from_nvs(void) {
         if (u8tmp < 2) u8tmp = 2; else if (u8tmp > 8) u8tmp = 8;
         shs_static_max_gate = u8tmp;
     }
+    if (nvs_get_u16(h, SHS_NVS_KEY_STILL_HOLD, &u16tmp) == ESP_OK)
+        shs_still_hold_sec = (u16tmp > SHS_STILL_HOLD_MAX_SEC) ? SHS_STILL_HOLD_MAX_SEC : u16tmp;
 
     nvs_close(h);
     shs_cfg_sync_sens_proxies();
 
-    ESP_LOGI(SHS_TAG, "NVS loaded: mv_cd=%us, occ_cd=%us, mv_sens=%u, st_sens=%u, mv_gate=%u, st_gate=%u",
+    ESP_LOGI(SHS_TAG, "NVS loaded: mv_cd=%us, occ_cd=%us, mv_sens=%u, st_sens=%u, mv_gate=%u, st_gate=%u, still_hold=%us",
              (unsigned)shs_movement_cooldown_sec, (unsigned)shs_occupancy_clear_sec,
              (unsigned)shs_moving_sens_0_100, (unsigned)shs_static_sens_0_100,
-             (unsigned)shs_moving_max_gate, (unsigned)shs_static_max_gate);
+             (unsigned)shs_moving_max_gate, (unsigned)shs_static_max_gate,
+             (unsigned)shs_still_hold_sec);
 }
 
 /* ============================================================================
@@ -742,6 +759,40 @@ static void shs_zb_set_ou_delay_ep2(uint16_t seconds) {
     esp_zb_lock_release();
 }
 
+static bool shs_zb_set_u32_attr(uint8_t endpoint, uint16_t cluster, uint16_t attr_id, uint32_t value) {
+    if (!shs_zb_ready) return false;
+    SHS_ZB_LOCK_ACQUIRE_OR_RETURN_FALSE();
+    esp_zb_zcl_set_attribute_val(endpoint, cluster, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, attr_id, &value, false);
+    esp_zb_lock_release();
+    return true;
+}
+
+/* ============================================================================
+ * STILL HOLD - used by the LD2410, LD2450 and Zigbee tasks
+ * ============================================================================ */
+
+static void shs_hold_set_limit(uint16_t seconds) {
+    if (!shs_hold_mutex) return;
+    xSemaphoreTake(shs_hold_mutex, portMAX_DELAY);
+    presence_hold_set_limit(&shs_hold, seconds);
+    xSemaphoreGive(shs_hold_mutex);
+}
+
+static void shs_hold_update(const presence_hold_target_t *targets, int count) {
+    if (!shs_hold_mutex) return;
+    xSemaphoreTake(shs_hold_mutex, portMAX_DELAY);
+    presence_hold_update(&shs_hold, (uint32_t)(esp_timer_get_time() / 1000), targets, count);
+    xSemaphoreGive(shs_hold_mutex);
+}
+
+static bool shs_hold_is_active(void) {
+    if (!shs_hold_mutex) return false;
+    xSemaphoreTake(shs_hold_mutex, portMAX_DELAY);
+    bool active = presence_hold_active(&shs_hold, (uint32_t)(esp_timer_get_time() / 1000));
+    xSemaphoreGive(shs_hold_mutex);
+    return active;
+}
+
 /* ============================================================================
  * LD2410 CALLBACKS - Update Zigbee attributes on sensor changes
  * ============================================================================ */
@@ -783,10 +834,24 @@ static void shs_on_state_change(const ld2410_state_t *state) {
      * If LD2450 sees 0 targets, ignore LD2410 detections - they're likely interference.
      * The LD2450 is more accurate and doesn't suffer from the same noise issues.
      * This effectively uses LD2450 as a "sanity check" for LD2410.
+     *
+     * Exception: the LD2450 also loses people who sit still. With still hold enabled,
+     * presence that is already on stays on for them. It never turns presence on.
      */
+    bool holding = false;
     if (shs_ld2450_target_count == 0) {
+        holding = shs_occupancy_state && shs_hold_is_active();
         raw_moving = false;
-        raw_static = false;
+        raw_static = holding;
+    }
+
+    if (holding != shs_still_hold_active &&
+        shs_zb_set_bool_attr(SHS_EP_OCC, ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
+                             SHS_ATTR_OCC_STILL_HOLD_ACTIVE, holding)) {
+        shs_still_hold_active = holding;
+        shs_zb_report_attr(SHS_EP_OCC, ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
+                           SHS_ATTR_OCC_STILL_HOLD_ACTIVE, false);
+        ESP_LOGI(SHS_TAG, "Still hold -> %s", holding ? "HOLDING" : "OFF");
     }
 
     uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
@@ -880,8 +945,29 @@ static void shs_on_state_change(const ld2410_state_t *state) {
                            SHS_ATTR_OCC_MOVING_TARGET, false);
         shs_zb_report_attr(SHS_EP_OCC, ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
                            SHS_ATTR_OCC_STATIC_TARGET, false);
+        if (shs_still_hold_sec > 0) {
+            shs_zb_report_attr(SHS_EP_OCC, ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
+                               SHS_ATTR_OCC_STILL_HOLD_ACTIVE, false);
+        }
         ESP_LOGD(SHS_TAG, "LD2410 resync sent (occ=%d moving=%d static=%d)",
                  shs_occupancy_state, shs_moving_state, shs_static_state);
+    }
+
+    /* Diagnostics: what the LD2410 itself sees, before any filtering or cooldown */
+    static uint32_t last_raw_ms = 0;
+    if (shs_ld2410_diagnostics && (now_ms - last_raw_ms) >= SHS_LD2410_RAW_INTERVAL_MS) {
+        uint32_t distance_dm = state->target.static_distance / 10;
+        if (distance_dm > 0xFF) distance_dm = 0xFF;
+        uint32_t sample = (uint32_t)(state->target.target_state & 0x03) |
+                          ((uint32_t)state->target.moving_energy << 8) |
+                          ((uint32_t)state->target.static_energy << 16) |
+                          (distance_dm << 24);
+        if (shs_zb_set_u32_attr(SHS_EP_OCC, ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
+                                SHS_ATTR_OCC_LD2410_RAW, sample)) {
+            last_raw_ms = now_ms;
+            shs_zb_report_attr(SHS_EP_OCC, ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
+                               SHS_ATTR_OCC_LD2410_RAW, false);
+        }
     }
 }
 
@@ -1084,19 +1170,25 @@ static bool shs_target_passes_zone_mode(int16_t x, int16_t y) {
 static void shs_on_ld2450_target_update(const ld2450_target_t *targets, uint8_t active_count) {
     /* Calculate effective count excluding targets in interference zones */
     uint8_t effective_count = 0;
+    presence_hold_target_t hold_targets[3];
+    int hold_target_count = 0;
     for (int i = 0; i < 3; i++) {
         if (is_valid_target(&targets[i]) && targets[i].active) {
-            /* Ignore targets outside the room boundary (e.g. seen through a wall) */
-            if (!ld2450_point_in_boundary(targets[i].x, targets[i].y)) {
-                continue;
-            }
-            /* Ignore targets in interference zones, then apply the zone mode (Include/Exclude) */
-            if (!shs_target_in_interference_zone(targets[i].x, targets[i].y) &&
-                shs_target_passes_zone_mode(targets[i].x, targets[i].y)) {
-                effective_count++;
-            }
+            /* Ignore targets outside the room boundary (e.g. seen through a wall) and in
+             * interference zones, then apply the zone mode (Include/Exclude) */
+            bool counts = ld2450_point_in_boundary(targets[i].x, targets[i].y) &&
+                          !shs_target_in_interference_zone(targets[i].x, targets[i].y) &&
+                          shs_target_passes_zone_mode(targets[i].x, targets[i].y);
+            if (counts) effective_count++;
+            hold_targets[hold_target_count++] = (presence_hold_target_t){
+                .x = targets[i].x, .y = targets[i].y, .counts = counts,
+            };
         }
     }
+
+    /* Before the target count changes: when it drops to 0, the LD2410 callback asks
+     * whether to hold */
+    shs_hold_update(hold_targets, hold_target_count);
 
     /* Update target count using effective count (excludes interference zones)
      * Only update local state if Zigbee report succeeds to prevent desync */
@@ -1631,6 +1723,15 @@ static void shs_ld2410c_force_update(void) {
             &shs_position_reporting,
             true
         );
+
+        esp_zb_zcl_set_attribute_val(
+            SHS_EP_LIGHT,
+            SHS_CL_CFG_ID,
+            ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+            SHS_ATTR_STILL_HOLD,
+            &shs_still_hold_sec,
+            true
+        );
         esp_zb_lock_release();
     }
 
@@ -1784,6 +1885,19 @@ static esp_err_t shs_zb_attribute_handler(const esp_zb_zcl_set_attr_value_messag
                 if (shs_position_reporting) {
                     ESP_LOGW(SHS_TAG, "WARNING: Position reporting will increase Zigbee traffic!");
                 }
+                return ESP_OK;
+
+            case SHS_ATTR_STILL_HOLD:
+                if (v > SHS_STILL_HOLD_MAX_SEC) v = SHS_STILL_HOLD_MAX_SEC;
+                shs_still_hold_sec = v;
+                shs_hold_set_limit(v);
+                shs_save_enqueue(SHS_SAVE_IMMEDIATE_U16, (SHS_ATTR_STILL_HOLD << 8));
+                ESP_LOGI(SHS_TAG, "Set Still Hold = %us", (unsigned)v);
+                return ESP_OK;
+
+            case SHS_ATTR_LD2410_DIAGNOSTICS:
+                shs_ld2410_diagnostics = (v8 != 0);
+                ESP_LOGI(SHS_TAG, "LD2410 Diagnostics = %s", shs_ld2410_diagnostics ? "ON" : "OFF");
                 return ESP_OK;
 
             case SHS_ATTR_MIN_MOVING_ENERGY:
@@ -2804,6 +2918,10 @@ static void shs_zigbee_task(void *pvParameters) {
             ESP_ZB_ZCL_ATTR_TYPE_U16, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &shs_min_moving_energy);
         esp_zb_custom_cluster_add_custom_attr(cfg_cl, SHS_ATTR_MIN_STATIC_ENERGY,
             ESP_ZB_ZCL_ATTR_TYPE_U16, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &shs_min_static_energy);
+        esp_zb_custom_cluster_add_custom_attr(cfg_cl, SHS_ATTR_STILL_HOLD,
+            ESP_ZB_ZCL_ATTR_TYPE_U16, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &shs_still_hold_sec);
+        esp_zb_custom_cluster_add_custom_attr(cfg_cl, SHS_ATTR_LD2410_DIAGNOSTICS,
+            ESP_ZB_ZCL_ATTR_TYPE_BOOL, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &shs_ld2410_diagnostics);
 
         /* Zone configuration attributes */
         esp_zb_custom_cluster_add_custom_attr(cfg_cl, SHS_ATTR_ZONE_TYPE_CFG,
@@ -2955,6 +3073,12 @@ static void shs_zigbee_task(void *pvParameters) {
         esp_zb_custom_cluster_add_custom_attr(occ, SHS_ATTR_OCC_STATIC_TARGET,
             ESP_ZB_ZCL_ATTR_TYPE_BOOL, ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING,
             &shs_static_state);
+        esp_zb_custom_cluster_add_custom_attr(occ, SHS_ATTR_OCC_STILL_HOLD_ACTIVE,
+            ESP_ZB_ZCL_ATTR_TYPE_BOOL, ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING,
+            &shs_still_hold_active);
+        esp_zb_custom_cluster_add_custom_attr(occ, SHS_ATTR_OCC_LD2410_RAW,
+            ESP_ZB_ZCL_ATTR_TYPE_U32, ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING,
+            &shs_ld2410_raw_sample);
 
         esp_zb_cluster_list_add_occupancy_sensing_cluster(cl, occ, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
 
@@ -3473,6 +3597,8 @@ static void shs_save_worker(void *pv) {
                         shs_cfg_save_u16(SHS_NVS_KEY_MV_CD, shs_movement_cooldown_sec);
                     } else if ((m.u16 >> 8) == SHS_ATTR_OCC_CLEAR_COOLDOWN) {
                         shs_cfg_save_u16(SHS_NVS_KEY_OCC_CD, shs_occupancy_clear_sec);
+                    } else if ((m.u16 >> 8) == SHS_ATTR_STILL_HOLD) {
+                        shs_cfg_save_u16(SHS_NVS_KEY_STILL_HOLD, shs_still_hold_sec);
                     }
                     break;
                 case SHS_SAVE_DEBOUNCE_SENS_MOVE:
@@ -3534,6 +3660,13 @@ void app_main(void) {
     if (target_data_mutex == NULL) {
         ESP_LOGE(SHS_TAG, "Failed to create target data mutex");
     }
+
+    /* Before any task that uses it. Without the mutex, still hold stays off */
+    shs_hold_mutex = xSemaphoreCreateMutex();
+    if (shs_hold_mutex == NULL) {
+        ESP_LOGE(SHS_TAG, "Failed to create still hold mutex");
+    }
+    shs_hold_set_limit(shs_still_hold_sec);
 
     /* Initialize light driver */
     light_driver_init(LIGHT_DEFAULT_OFF);

@@ -70,12 +70,12 @@
 #define SHS_MODEL_IDENTIFIER            "\x10SHS-Z2M-Presence"
 
 /* Optional Basic metadata */
-#define SHS_BASIC_DATE_CODE             "2026-10-06"
-#define SHS_BASIC_SW_BUILD_ID           "v1.3.1"
+#define SHS_BASIC_DATE_CODE             "2026-12-22"
+#define SHS_BASIC_SW_BUILD_ID           "v1.3.2"
 
 /* Zigbee OTA (client on EP1). File version format: 0xMMmmpp00 - must match
  * SHS_BASIC_SW_BUILD_ID (tools/make_release.py checks this) and increase every release. */
-#define SHS_OTA_FILE_VERSION            0x01030100
+#define SHS_OTA_FILE_VERSION            0x01030200
 #define SHS_OTA_MANUFACTURER_CODE       0x131B      /* Espressif (esp-zigbee-sdk default) */
 #define SHS_OTA_IMAGE_TYPE              0x5301      /* Unique to SHS-Z2M-Presence */
 #define SHS_OTA_HW_VERSION              0x0001
@@ -108,6 +108,8 @@
 #define SHS_ATTR_POSITION_REPORTING     0x0008  /* bool, enable X/Y position reporting (config mode) */
 #define SHS_ATTR_MIN_MOVING_ENERGY      0x0009  /* uint16, 0-100 (minimum energy for moving detection) */
 #define SHS_ATTR_MIN_STATIC_ENERGY      0x000A  /* uint16, 0-100 (minimum energy for static detection) */
+#define SHS_ATTR_STILL_HOLD             0x000B  /* uint16, 0-600 seconds, 0 = off (keep presence for people lost while still) */
+#define SHS_ATTR_LD2410_DIAGNOSTICS     0x000C  /* bool, report raw LD2410 readings (not saved) */
 
 /* Zone configuration attributes (on Config cluster 0xFDCD) */
 /* Zone type values: 0=off, 1=detection (include), 2=filter (exclude), 3=interference */
@@ -168,6 +170,10 @@
 
 #define SHS_ATTR_OCC_MOVING_TARGET      0xF001  /* bool, manufacturer-specific */
 #define SHS_ATTR_OCC_STATIC_TARGET      0xF002  /* bool, manufacturer-specific */
+#define SHS_ATTR_OCC_STILL_HOLD_ACTIVE  0xF003  /* bool, presence is currently kept by still hold */
+#define SHS_ATTR_OCC_LD2410_RAW         0xF004  /* uint32, raw LD2410 reading (diagnostics mode only):
+                                                 * bits 0-1 moving/static, 8-15 moving energy,
+                                                 * 16-23 static energy, 24-31 static distance in dm */
 
 /* Standard occupancy cluster attribute */
 #define SHS_ZCL_ATTR_OCC_PIR_OU_DELAY   0x0010
@@ -181,6 +187,7 @@
 /* NVS debounce */
 #define SHS_NVS_DEBOUNCE_MS             500
 #define SHS_COOLDOWN_MAX_SEC            300
+#define SHS_STILL_HOLD_MAX_SEC          600
 
 /* ============================================================================
  * LD2450 TARGET CLUSTER ATTRIBUTES (0xFDCF on EP3)

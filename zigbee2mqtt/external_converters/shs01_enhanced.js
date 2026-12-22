@@ -13,6 +13,9 @@
  * - For zone configuration in web app
  * - Disable when not configuring to reduce Zigbee traffic
  *
+ * Still Hold (firmware v1.4.0+, off by default):
+ * - Keeps presence on for people the LD2450 loses while they sit still (see README)
+ *
  * OTA Updates (firmware v1.2.0+):
  * - Set ota.zigbee_ota_override_index_location in configuration.yaml (see README)
  * - Re-interview the device once after flashing v1.2.0 so Z2M sees the OTA cluster
@@ -69,6 +72,8 @@ const ATTR_STATIC_SENSITIVITY = 0x0004;
 const ATTR_MOVING_MAX_GATE = 0x0005;
 const ATTR_STATIC_MAX_GATE = 0x0006;
 const ATTR_POSITION_REPORTING = 0x0008;
+const ATTR_STILL_HOLD = 0x000B;          // firmware v1.4.0+
+const ATTR_LD2410_DIAGNOSTICS = 0x000C;  // firmware v1.4.0+
 
 // Zone configuration attributes (on Config cluster 0xFDCD)
 const ATTR_ZONE1_ENABLED = 0x0021;
@@ -127,6 +132,8 @@ const ATTR_ZONE5_TARGETS_CFG = 0x0065;  // uint8, read-only from firmware
 // Manufacturer-specific attributes on Occupancy cluster (EP2) - minimal set
 const ATTR_MS_MOVING = 0xF001;
 const ATTR_MS_STATIC = 0xF002;
+const ATTR_MS_STILL_HOLD_ACTIVE = 0xF003;
+const ATTR_MS_LD2410_RAW = 0xF004;
 
 // Zone configuration storage (local to converter)
 let zoneConfig = {
@@ -331,6 +338,19 @@ const definition = {
                     if (st !== undefined) {
                         result.static_target = (st === true || st === 1);
                     }
+                    // Firmware v1.4.0+: only reported while still_hold / ld2410_diagnostics is on
+                    const hold = d[ATTR_MS_STILL_HOLD_ACTIVE];
+                    if (hold !== undefined) {
+                        result.still_hold_active = (hold === true || hold === 1);
+                    }
+                    const raw = d[ATTR_MS_LD2410_RAW];
+                    if (raw !== undefined) {
+                        // Packed uint32: state, moving energy, static energy, static distance (dm)
+                        result.ld2410_raw_state = ['none', 'moving', 'static', 'both'][raw & 0x03];
+                        result.ld2410_raw_moving_energy = (raw >>> 8) & 0xFF;
+                        result.ld2410_raw_static_energy = (raw >>> 16) & 0xFF;
+                        result.ld2410_raw_static_distance = ((raw >>> 24) & 0xFF) / 10;
+                    }
                 }
 
                 // EP3 = LD2450 occupancy
@@ -371,6 +391,12 @@ const definition = {
                 if (msg.data.hasOwnProperty(ATTR_POSITION_REPORTING)) {
                     result.position_reporting = msg.data[ATTR_POSITION_REPORTING] === 1 || msg.data[ATTR_POSITION_REPORTING] === true;
                 }
+                if (msg.data.hasOwnProperty(ATTR_STILL_HOLD)) {
+                    result.still_hold = msg.data[ATTR_STILL_HOLD];
+                }
+                if (msg.data.hasOwnProperty(ATTR_LD2410_DIAGNOSTICS)) {
+                    result.ld2410_diagnostics = msg.data[ATTR_LD2410_DIAGNOSTICS] === 1 || msg.data[ATTR_LD2410_DIAGNOSTICS] === true;
+                }
                 // Zone target counts from firmware (these are read-only, calculated by firmware)
                 if (msg.data.hasOwnProperty(ATTR_ZONE1_TARGETS_CFG)) {
                     result.zone_1_targets = msg.data[ATTR_ZONE1_TARGETS_CFG];
@@ -396,7 +422,8 @@ const definition = {
         tz.on_off,
         {
             key: ['moving_cooldown', 'occupancy_delay', 'moving_sensitivity', 'static_sensitivity',
-                  'moving_max_distance', 'static_max_distance', 'position_reporting'],
+                  'moving_max_distance', 'static_max_distance', 'position_reporting',
+                  'still_hold', 'ld2410_diagnostics'],
             convertSet: async (entity, key, value, meta) => {
                 const endpoint = meta.device.getEndpoint(EP_LIGHT);
                 if (!endpoint) {
@@ -413,6 +440,8 @@ const definition = {
                     'moving_max_distance': {id: ATTR_MOVING_MAX_GATE, type: 0x21},
                     'static_max_distance': {id: ATTR_STATIC_MAX_GATE, type: 0x21},
                     'position_reporting': {id: ATTR_POSITION_REPORTING, type: 0x10},
+                    'still_hold': {id: ATTR_STILL_HOLD, type: 0x21},
+                    'ld2410_diagnostics': {id: ATTR_LD2410_DIAGNOSTICS, type: 0x10},
                 };
 
                 const attr = lookup[key];
@@ -433,6 +462,10 @@ const definition = {
                 if (key === 'position_reporting') {
                     writeValue = value ? 1 : 0;
                     console.log(`SHS01: Setting position_reporting = ${writeValue} (was: ${value})`);
+                }
+
+                if (key === 'ld2410_diagnostics') {
+                    writeValue = value ? 1 : 0;
                 }
 
                 // Write with explicit type for manufacturer-specific cluster
@@ -461,6 +494,8 @@ const definition = {
                     'moving_max_distance': ATTR_MOVING_MAX_GATE,
                     'static_max_distance': ATTR_STATIC_MAX_GATE,
                     'position_reporting': ATTR_POSITION_REPORTING,
+                    'still_hold': ATTR_STILL_HOLD,
+                    'ld2410_diagnostics': ATTR_LD2410_DIAGNOSTICS,
                 };
 
                 const attrId = lookup[key];
@@ -766,6 +801,26 @@ const definition = {
             .withDescription('Max distance for static detection (1.5-6m)'),
         exposes.binary('position_reporting', ea.ALL, true, false)
             .withDescription('Enable position reporting for zone configuration (increases Zigbee traffic)'),
+        exposes.numeric('still_hold', ea.ALL)
+            .withValueMin(0)
+            .withValueMax(600)
+            .withUnit('s')
+            .withDescription('Keep presence on for up to this long after the LD2450 loses someone who was sitting still (0 = off, firmware v1.4.0+)'),
+        exposes.binary('ld2410_diagnostics', ea.ALL, true, false)
+            .withDescription('Report raw LD2410 readings every 5 s, for troubleshooting (off after a restart, firmware v1.4.0+)'),
+
+        // Diagnostics (firmware v1.4.0+), only updated while still_hold / ld2410_diagnostics is on
+        exposes.binary('still_hold_active', ea.STATE, true, false)
+            .withDescription('Presence is currently kept on by still_hold'),
+        exposes.enum('ld2410_raw_state', ea.STATE, ['none', 'moving', 'static', 'both'])
+            .withDescription('What the LD2410 sees by itself, before LD2450 filtering and cooldowns'),
+        exposes.numeric('ld2410_raw_moving_energy', ea.STATE)
+            .withDescription('Raw LD2410 moving energy (0-100)'),
+        exposes.numeric('ld2410_raw_static_energy', ea.STATE)
+            .withDescription('Raw LD2410 static energy (0-100)'),
+        exposes.numeric('ld2410_raw_static_distance', ea.STATE)
+            .withUnit('m')
+            .withDescription('Raw LD2410 static target distance'),
 
         // Zone configuration - composite object that accepts all zone settings at once
         exposes.composite('zone_config', 'zone_config', ea.SET)
@@ -1031,6 +1086,13 @@ const definition = {
             ]);
         } catch (e) {
             console.log('SHS01: Failed to read config on EP1:', e.message);
+        }
+
+        // Separate read: older firmware doesn't have these
+        try {
+            await endpoint1.read(CLUSTER_CONFIG, [ATTR_STILL_HOLD, ATTR_LD2410_DIAGNOSTICS]);
+        } catch (e) {
+            console.log('SHS01: Failed to read still hold config on EP1 (needs firmware v1.4.0+):', e.message);
         }
 
         // Read zone target counts

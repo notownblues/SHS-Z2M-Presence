@@ -124,7 +124,7 @@ The 4 antenna patches (gold squares) must be positioned at the **top** of the en
 - **Zone Shapes**: Each zone is a rectangle or a polygon of up to 8 corners, so zones can follow the walls on a corner mount
 - **Multi-Target Tracking**: Track up to 3 simultaneous targets with X/Y positions
 - **Zone Types**: Detection (inclusion), Filter (exclusion), and Interference (false positive filtering)
-- **Still Hold**: Keeps presence on for people who sit still after the LD2450 loses them (off by default, see [Still Hold](#still-hold))
+- **Still Hold**: Keeps presence on for people who sit still after the LD2450 loses them, and stops a machine from turning it on in an empty room (off by default, see [Still Hold](#still-hold))
 - **Room Boundary**: Ignore targets outside your room's outline (up to 8 corners), without using a zone
 - **Zigbee Router Mode**: Stable connection that also extends your Zigbee mesh
 - **Wireless Updates (OTA)**: Update the firmware from the Zigbee2MQTT OTA tab, no USB needed (v1.2.0+, see [OTA Updates](#ota-updates-via-zigbee2mqtt))
@@ -232,6 +232,18 @@ Save the file and restart Zigbee2MQTT.
 2. If a newer version is listed, click **Update firmware**.
 3. Leave the sensor powered. With Z2M's default OTA settings, a full image (~700 KB) takes **about an hour**. The sensor keeps detecting and reporting during the download.
 4. When the download finishes, the sensor restarts into the new firmware and reconnects.
+
+### Beta versions
+
+Beta versions are marked **Pre-release** on the [Releases page](https://github.com/notownblues/SHS-Z2M-Presence/releases). They have been tested less, and Zigbee2MQTT doesn't offer them unless you use the beta index:
+
+```yaml
+ota:
+  zigbee_ota_override_index_location:
+    https://raw.githubusercontent.com/notownblues/SHS-Z2M-Presence/still-hold/ota/index-beta.json
+```
+
+Install the converter from the same pre-release too, restart Zigbee2MQTT, and update one sensor first. When the final version is out, change the address back to the one above. To go back to an older version, flash its merged `.bin` over USB.
 
 ---
 
@@ -361,7 +373,7 @@ It also makes `occupancy_ld2410` depend on the LD2450, which can lose people who
 
 ## Still Hold
 
-Since firmware v1.4.0. Off by default.
+Since firmware v1.4.0, which is still in beta (v1.3.6, see [Beta versions](#beta-versions)). Off by default.
 
 ### Why I Added It
 
@@ -381,9 +393,11 @@ The last one also works when the two got so close that they became one target, a
 
 Presence then stays on until the LD2450 sees the person again, for at most `still_hold` seconds, followed by the normal `occupancy_delay`. While somebody else is still in view, those seconds don't start counting yet.
 
-180 is a good start. In my own test, at a desk in a room with a running 3D printer, the LD2450 once lost me for 199 seconds, so use 300 if presence still drops while you sit there.
+180 is a good start. In a test at a desk near a running 3D printer, the LD2450 once lost the person for 199 seconds, so use 300 if presence still drops while you sit there.
 
 If you walk out, the LD2450 sees you get up and leave, and `occupancy_ld2410` clears after `occupancy_delay` as before. Still Hold only extends presence that is already on, so it can't turn presence on in an empty room.
+
+It also helps with the lights coming on in an empty room. The target of a running machine sometimes slips out of its Interference zone for a few seconds, and that used to count as somebody walking in. With Still Hold on, a target that comes straight out of an Interference zone while presence is off has to stay out for 5 seconds or get 1 metre away first. Somebody who appears anywhere else turns presence on right away.
 
 ### Limits
 
@@ -396,9 +410,11 @@ Presence can stay on for up to `still_hold` + `occupancy_delay` seconds after yo
 - you go straight from your seat into an Interference zone and don't come out again
 - the LD2450 didn't see one of several people leave
 
+If you enter the room through an Interference zone, `occupancy_ld2410` can come on up to 5 seconds later than before. Walking at a normal pace takes you 1 metre away in about a second.
+
 ### Settings and Troubleshooting
 
-`still_hold` is saved on the sensor. While it is on, `still_hold_active` shows when presence is being held (`static_target` is on as well). It doesn't affect the LD2450 entities.
+`still_hold` is saved on the sensor. While it is on, `still_hold_active` shows when presence is being held (`static_target` is on as well). It doesn't affect the LD2450 entities, so `occupancy_ld2450` and `ld2450_target_count` still react to a machine's target right away.
 
 To see what the LD2410C detects by itself, before the cross-check and cooldowns, turn on `ld2410_diagnostics`. It fills the `ld2410_raw_*` entities every 5 seconds and turns itself off when the sensor restarts.
 

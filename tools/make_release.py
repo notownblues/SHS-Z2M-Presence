@@ -6,9 +6,10 @@ Produces in build/release/:
   SHS_Z2M_Presence_vX.Y.Z.ota         Zigbee OTA image for Zigbee2MQTT
   SHS_Z2M_Presence_vX.Y.Z_merged.bin  Full image for USB / ESPHome Web flashing
 and updates ota/index.json (the Z2M OTA override index) to point at the new image.
+With --beta it updates ota/index-beta.json instead, for a pre-release tagged vX.Y.Z-beta.
 
 Run with the ESP-IDF Python env active (esptool is needed for the merged bin):
-  python tools/make_release.py [--notes "Release notes"]
+  python tools/make_release.py [--beta] [--notes "Release notes"]
 """
 
 import argparse
@@ -25,6 +26,7 @@ HEADER = ROOT / "main" / "shs01.h"
 BUILD = ROOT / "build"
 OUT = BUILD / "release"
 INDEX = ROOT / "ota" / "index.json"
+INDEX_BETA = ROOT / "ota" / "index-beta.json"
 
 APP_BIN = BUILD / "SHS_Z2M_Presence.bin"
 REPO_URL = "https://github.com/notownblues/SHS-Z2M-Presence"
@@ -95,15 +97,15 @@ def build_merged(out_path):
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
 
 
-def update_index(v, ota_name, ota_data, header_string, notes):
-    entries = json.loads(INDEX.read_text()) if INDEX.exists() else []
+def update_index(index, tag, v, ota_name, ota_data, header_string, notes):
+    entries = json.loads(index.read_text()) if index.exists() else []
     # Keep only entries for other devices; this device always gets just the latest image
     entries = [e for e in entries
                if not (e.get("imageType") == v["image_type"]
                        and e.get("manufacturerCode") == v["manufacturer_code"])]
     entry = {
         "fileName": ota_name,
-        "url": f"{REPO_URL}/releases/download/{v['sw']}/{ota_name}",
+        "url": f"{REPO_URL}/releases/download/{tag}/{ota_name}",
         "fileVersion": v["file_version"],
         "fileSize": len(ota_data),
         "manufacturerCode": v["manufacturer_code"],
@@ -116,14 +118,16 @@ def update_index(v, ota_name, ota_data, header_string, notes):
     if notes:
         entry["releaseNotes"] = notes
     entries.append(entry)
-    INDEX.parent.mkdir(exist_ok=True)
-    INDEX.write_text(json.dumps(entries, indent=2) + "\n")
+    index.parent.mkdir(exist_ok=True)
+    index.write_text(json.dumps(entries, indent=2) + "\n")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--notes", help="release notes shown in the Z2M OTA tab")
-    ap.add_argument("--no-index", action="store_true", help="don't update ota/index.json")
+    ap.add_argument("--no-index", action="store_true", help="don't update the index")
+    ap.add_argument("--beta", action="store_true",
+                    help="update ota/index-beta.json, for a pre-release tagged vX.Y.Z-beta")
     args = ap.parse_args()
 
     if not APP_BIN.exists():
@@ -131,6 +135,9 @@ def main():
     v = read_versions()
     app = APP_BIN.read_bytes()
     OUT.mkdir(parents=True, exist_ok=True)
+
+    index = INDEX_BETA if args.beta else INDEX
+    tag = v["sw"] + ("-beta" if args.beta else "")
 
     ota_name = f"SHS_Z2M_Presence_{v['sw']}.ota"
     ota_data, header_string = build_ota(v, app)
@@ -140,13 +147,13 @@ def main():
     build_merged(OUT / merged_name)
 
     if not args.no_index:
-        update_index(v, ota_name, ota_data, header_string, args.notes)
+        update_index(index, tag, v, ota_name, ota_data, header_string, args.notes)
 
     print(f"Version:      {v['sw']} (file version 0x{v['file_version']:08X})")
     print(f"OTA image:    {OUT / ota_name} ({len(ota_data)} bytes)")
     print(f"Merged bin:   {OUT / merged_name}")
-    print(f"Index:        {'unchanged' if args.no_index else INDEX.relative_to(ROOT)}")
-    print(f"Next: attach both files to the GitHub release '{v['sw']}', then commit ota/index.json")
+    print(f"Index:        {'unchanged' if args.no_index else index.relative_to(ROOT)}")
+    print(f"Next: attach both files to the GitHub release '{tag}', then commit {index.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":

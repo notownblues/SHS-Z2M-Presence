@@ -714,6 +714,20 @@ static bool shs_zb_set_bool_attr(uint8_t endpoint, uint16_t cluster, uint16_t at
     return true;
 }
 
+/* esp_zb_zcl_report_attr_cmd_req() asserts, and restarts the device, when the stack has no
+ * reporting entry for the attribute, e.g. on a new device that Z2M hasn't configured yet.
+ * Call with the Zigbee lock held. */
+static bool shs_zb_can_report(uint8_t endpoint, uint16_t cluster, uint16_t attr_id, uint16_t manuf_code) {
+    esp_zb_zcl_attr_location_info_t attr = {
+        .endpoint_id = endpoint,
+        .cluster_id = cluster,
+        .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        .manuf_code = manuf_code,
+        .attr_id = attr_id,
+    };
+    return esp_zb_zcl_find_reporting_info(attr) != NULL;
+}
+
 /* Explicit attribute report sender - sends report directly to coordinator */
 static void shs_zb_report_attr(uint8_t endpoint, uint16_t cluster, uint16_t attr_id, bool is_mfr_specific) {
     if (!shs_zb_ready) return;
@@ -734,6 +748,13 @@ static void shs_zb_report_attr(uint8_t endpoint, uint16_t cluster, uint16_t attr
     };
 
     SHS_ZB_LOCK_ACQUIRE_OR_RETURN();
+    if (!shs_zb_can_report(endpoint, cluster, attr_id,
+                           is_mfr_specific ? 0x115F : ESP_ZB_ZCL_ATTR_NON_MANUFACTURER_SPECIFIC)) {
+        /* Nobody asked for reports: not a connection problem, so keep the no-TX check quiet */
+        shs_last_successful_tx = (uint32_t)(esp_timer_get_time() / 1000);
+        esp_zb_lock_release();
+        return;
+    }
     esp_zb_zcl_report_attr_cmd_req(&cmd);
     shs_last_successful_tx = (uint32_t)(esp_timer_get_time() / 1000);
     shs_tx_success_count++;
@@ -759,11 +780,45 @@ static void shs_zb_set_ou_delay_ep2(uint16_t seconds) {
     esp_zb_lock_release();
 }
 
-static bool shs_zb_set_u32_attr(uint8_t endpoint, uint16_t cluster, uint16_t attr_id, uint32_t value) {
+/* Set an EP2 occupancy cluster attribute and report it to the coordinator, for attributes
+ * the converter doesn't configure reporting for. esp_zb_zcl_report_attr_cmd_req() can't be
+ * used for those: it asserts, and restarts the device, when the stack has no reporting
+ * entry for the attribute. This sends the same ZCL frame without needing one.
+ * Returns true if successful, false if Zigbee not ready, lock failed or send failed */
+static bool shs_zb_send_occ_attr(uint16_t attr_id, uint8_t zcl_type, uint32_t value, uint8_t size) {
     if (!shs_zb_ready) return false;
+
+    static uint8_t seq = 0;
+    uint8_t frame[10] = {
+        0x18,       /* Frame control: global command, server to client, no default response */
+        seq,
+        0x0A,       /* Report attributes */
+        attr_id & 0xFF, attr_id >> 8,
+        zcl_type,
+    };
+    if (size > sizeof(value)) return false;
+    memcpy(&frame[6], &value, size);        /* Little endian, like the ESP32 */
+
+    esp_zb_apsde_data_req_t req = {
+        .dst_addr_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+        .dst_addr.addr_short = 0x0000,      /* Coordinator address */
+        .dst_endpoint = 1,                  /* Coordinator endpoint */
+        .profile_id = ESP_ZB_AF_HA_PROFILE_ID,
+        .cluster_id = ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
+        .src_endpoint = SHS_EP_OCC,
+        .asdu_length = 6 + size,
+        .asdu = frame,                      /* Copied by the stack */
+        .tx_options = ESP_ZB_APSDE_TX_OPT_ACK_TX,
+        .radius = 30,
+    };
+
     SHS_ZB_LOCK_ACQUIRE_OR_RETURN_FALSE();
-    esp_zb_zcl_set_attribute_val(endpoint, cluster, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, attr_id, &value, false);
+    esp_zb_zcl_set_attribute_val(SHS_EP_OCC, ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
+                                 ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, attr_id, &value, false);
+    esp_err_t err = esp_zb_aps_data_request(&req);
     esp_zb_lock_release();
+    if (err != ESP_OK) return false;
+    seq++;
     return true;
 }
 
@@ -846,11 +901,8 @@ static void shs_on_state_change(const ld2410_state_t *state) {
     }
 
     if (holding != shs_still_hold_active &&
-        shs_zb_set_bool_attr(SHS_EP_OCC, ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
-                             SHS_ATTR_OCC_STILL_HOLD_ACTIVE, holding)) {
+        shs_zb_send_occ_attr(SHS_ATTR_OCC_STILL_HOLD_ACTIVE, ESP_ZB_ZCL_ATTR_TYPE_BOOL, holding, 1)) {
         shs_still_hold_active = holding;
-        shs_zb_report_attr(SHS_EP_OCC, ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
-                           SHS_ATTR_OCC_STILL_HOLD_ACTIVE, false);
         ESP_LOGI(SHS_TAG, "Still hold -> %s", holding ? "HOLDING" : "OFF");
     }
 
@@ -946,8 +998,8 @@ static void shs_on_state_change(const ld2410_state_t *state) {
         shs_zb_report_attr(SHS_EP_OCC, ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
                            SHS_ATTR_OCC_STATIC_TARGET, false);
         if (shs_still_hold_sec > 0) {
-            shs_zb_report_attr(SHS_EP_OCC, ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
-                               SHS_ATTR_OCC_STILL_HOLD_ACTIVE, false);
+            shs_zb_send_occ_attr(SHS_ATTR_OCC_STILL_HOLD_ACTIVE, ESP_ZB_ZCL_ATTR_TYPE_BOOL,
+                                 shs_still_hold_active, 1);
         }
         ESP_LOGD(SHS_TAG, "LD2410 resync sent (occ=%d moving=%d static=%d)",
                  shs_occupancy_state, shs_moving_state, shs_static_state);
@@ -962,11 +1014,8 @@ static void shs_on_state_change(const ld2410_state_t *state) {
                           ((uint32_t)state->target.moving_energy << 8) |
                           ((uint32_t)state->target.static_energy << 16) |
                           (distance_dm << 24);
-        if (shs_zb_set_u32_attr(SHS_EP_OCC, ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
-                                SHS_ATTR_OCC_LD2410_RAW, sample)) {
+        if (shs_zb_send_occ_attr(SHS_ATTR_OCC_LD2410_RAW, ESP_ZB_ZCL_ATTR_TYPE_U32, sample, 4)) {
             last_raw_ms = now_ms;
-            shs_zb_report_attr(SHS_EP_OCC, ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
-                               SHS_ATTR_OCC_LD2410_RAW, false);
         }
     }
 }
@@ -1014,6 +1063,12 @@ static bool shs_zb_report_analog_attr(uint8_t endpoint) {
     };
 
     SHS_ZB_LOCK_ACQUIRE_OR_RETURN_FALSE();
+    if (!shs_zb_can_report(endpoint, SHS_CLUSTER_ANALOG_INPUT, SHS_ATTR_PRESENT_VALUE,
+                           ESP_ZB_ZCL_ATTR_NON_MANUFACTURER_SPECIFIC)) {
+        shs_last_successful_tx = (uint32_t)(esp_timer_get_time() / 1000);
+        esp_zb_lock_release();
+        return true;    /* Value is set, nobody asked for reports */
+    }
     esp_zb_zcl_report_attr_cmd_req(&cmd);
     shs_last_successful_tx = (uint32_t)(esp_timer_get_time() / 1000);
     shs_tx_success_count++;
@@ -1061,6 +1116,12 @@ static bool shs_zb_report_binary_attr(uint8_t endpoint) {
     };
 
     SHS_ZB_LOCK_ACQUIRE_OR_RETURN_FALSE();
+    if (!shs_zb_can_report(endpoint, SHS_CLUSTER_BINARY_INPUT, SHS_ATTR_PRESENT_VALUE_BINARY,
+                           ESP_ZB_ZCL_ATTR_NON_MANUFACTURER_SPECIFIC)) {
+        shs_last_successful_tx = (uint32_t)(esp_timer_get_time() / 1000);
+        esp_zb_lock_release();
+        return true;    /* Value is set, nobody asked for reports */
+    }
     esp_zb_zcl_report_attr_cmd_req(&cmd);
     shs_last_successful_tx = (uint32_t)(esp_timer_get_time() / 1000);
     shs_tx_success_count++;
@@ -3074,11 +3135,9 @@ static void shs_zigbee_task(void *pvParameters) {
             ESP_ZB_ZCL_ATTR_TYPE_BOOL, ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING,
             &shs_static_state);
         esp_zb_custom_cluster_add_custom_attr(occ, SHS_ATTR_OCC_STILL_HOLD_ACTIVE,
-            ESP_ZB_ZCL_ATTR_TYPE_BOOL, ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING,
-            &shs_still_hold_active);
+            ESP_ZB_ZCL_ATTR_TYPE_BOOL, ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY, &shs_still_hold_active);
         esp_zb_custom_cluster_add_custom_attr(occ, SHS_ATTR_OCC_LD2410_RAW,
-            ESP_ZB_ZCL_ATTR_TYPE_U32, ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING,
-            &shs_ld2410_raw_sample);
+            ESP_ZB_ZCL_ATTR_TYPE_U32, ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY, &shs_ld2410_raw_sample);
 
         esp_zb_cluster_list_add_occupancy_sensing_cluster(cl, occ, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
 

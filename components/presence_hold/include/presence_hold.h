@@ -12,7 +12,9 @@
  * leaving?
  *
  *   - gone while still                               -> hold
- *   - moved away faster than people walk (the dot slid to something else)
+ *   - moved away faster or slower than people walk (the dot went to something else)
+ *                                                    -> hold
+ *   - went straight from the seat into an interference zone, at any speed
  *                                                    -> hold
  *   - gone while walking, or never sat still         -> no hold
  *   - seen again where they sat                      -> tracked again
@@ -21,7 +23,8 @@
  * A seat somebody got up from is remembered for the same time. Back in it, they count as
  * sitting almost at once: the radar often shows a seated person for only a few seconds.
  *
- * Anything ambiguous means no hold, which is the behaviour without this module.
+ * What it can't tell apart, and holds: leaving at less than about 0.7 m/s, and walking
+ * straight into an interference zone without coming out again.
  *
  * Plain C without ESP-IDF dependencies, so the same code runs in test/host. Not thread
  * safe: the caller must serialize access.
@@ -39,16 +42,21 @@ extern "C" {
 
 #define PRESENCE_HOLD_MAX_TARGETS   3       /* The LD2450 reports up to 3 targets */
 #define PRESENCE_HOLD_MAX_TRACKS    6       /* 3 visible + 3 remembered */
-#define PRESENCE_HOLD_HISTORY       8       /* Recent positions per track, for its speed */
+#define PRESENCE_HOLD_HISTORY       14      /* Recent positions per track, for its speed */
+#define PRESENCE_HOLD_PATH          8       /* Places a target passed since it left its seat */
 
 typedef struct {
     int16_t x, y;                           /* mm, sensor coordinates */
     bool    counts;                         /* Counts towards occupancy: false in an
                                              * interference zone, outside the room, ... */
+    bool    interference;                   /* Doesn't count because of an interference zone:
+                                             * something in there attracts the radar's dots */
 } presence_hold_target_t;
 
 typedef struct {
     bool     used;
+    uint32_t dot;                           /* Which radar dot this is, or with lost: which
+                                             * dot is or was the person who sat there */
     bool     lost;                          /* Not visible, remembered as sitting still */
     bool     vacant;                        /* With lost: they got up, only remember the seat */
     bool     counts;                        /* Visible where it counts towards occupancy... */
@@ -63,9 +71,14 @@ typedef struct {
     uint32_t fast_frames;                   /* Frames in a row above jump speed */
     bool     jumped;                        /* Moved faster than a person walks... */
     uint32_t jump_ms;                       /* ...most recently at this time */
+    bool     walked;                        /* Moved like a person walks... */
+    uint32_t walked_ms;                     /* ...most recently at this time */
     int16_t  history_x[PRESENCE_HOLD_HISTORY], history_y[PRESENCE_HOLD_HISTORY];  /* Newest first */
     uint32_t history_ms[PRESENCE_HOLD_HISTORY];
     uint8_t  history_len;
+    int16_t  path_x[PRESENCE_HOLD_PATH], path_y[PRESENCE_HOLD_PATH];
+    uint8_t  path_len;                      /* PRESENCE_HOLD_PATH + 1: went all over the place */
+    bool     drawn;                         /* Has been in an interference zone since then */
 } presence_hold_track_t;
 
 typedef struct {
@@ -73,6 +86,7 @@ typedef struct {
     bool     started;
     uint32_t last_update_ms;
     uint32_t frame_ms;                      /* Time of the last frame, see presence_hold.c */
+    uint32_t last_dot;
     presence_hold_track_t tracks[PRESENCE_HOLD_MAX_TRACKS];
 } presence_hold_t;
 

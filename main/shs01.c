@@ -1237,12 +1237,13 @@ static void shs_on_ld2450_target_update(const ld2450_target_t *targets, uint8_t 
         if (is_valid_target(&targets[i]) && targets[i].active) {
             /* Ignore targets outside the room boundary (e.g. seen through a wall) and in
              * interference zones, then apply the zone mode (Include/Exclude) */
-            bool counts = ld2450_point_in_boundary(targets[i].x, targets[i].y) &&
-                          !shs_target_in_interference_zone(targets[i].x, targets[i].y) &&
+            bool interference = shs_target_in_interference_zone(targets[i].x, targets[i].y);
+            bool counts = ld2450_point_in_boundary(targets[i].x, targets[i].y) && !interference &&
                           shs_target_passes_zone_mode(targets[i].x, targets[i].y);
             if (counts) effective_count++;
             hold_targets[hold_target_count++] = (presence_hold_target_t){
-                .x = targets[i].x, .y = targets[i].y, .counts = counts,
+                .x = targets[i].x, .y = targets[i].y,
+                .counts = counts, .interference = interference,
             };
         }
     }

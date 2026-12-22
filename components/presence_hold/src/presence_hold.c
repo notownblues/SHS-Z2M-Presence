@@ -16,8 +16,8 @@
 #define LEAVE_MS            1000    /* Away from the anchor for this long = moved elsewhere */
 
 /* Seated people stay under about 0.6 m/s, position noise included, and walk at
- * 0.8-1.5 m/s indoors. When the radar moves its dot to another reflector it slides there
- * at 2-5 m/s. */
+ * 0.8-1.5 m/s indoors. When the radar moves its dot to another reflector it mostly jumps
+ * there, at 2-5 m/s. */
 #define SPEED_WINDOW_MS     400
 #define WALK_SPEED_MM_S     700
 #define JUMP_SPEED_MM_S     2000
@@ -25,6 +25,18 @@
 #define JUMP_RECENT_MS      1500    /* Moved again within this time = part of the jump */
 #define DECIDE_MS           800     /* A jump may still be building up when the dot enters an
                                      * ignored area: keep watching it this long */
+
+/* The dot can also drift to the other reflector, at 0.3-0.6 m/s. So leaving a seat only
+ * counts when the dot moved at walking pace: this far in two steps of STEP_MS, and part of
+ * it in each step (a dot that hops moves in one of them). */
+#define STEP_MS             500
+#define STEP_MM             250
+#define WALK_MM             750
+
+/* Into an interference zone the dot drifts at any speed, also at walking pace. But it goes
+ * straight there from the seat, which a person on their way out rarely does. */
+#define PATH_STEP_MM        300     /* Remember places this far apart */
+#define PATH_WIDTH_MM       400     /* Straight = all of them this close to the line */
 
 #define GOT_UP_RADIUS_MM    1000    /* A target appearing this close to a lost person... */
 #define GOT_UP_MS           1000    /* ...and staying away this long is that person */
@@ -72,15 +84,114 @@ static bool faster_than(const presence_hold_track_t *t, int32_t speed_mm_s) {
            sq(speed_mm_s * SPEED_WINDOW_MS / 1000);
 }
 
+/* Index of the newest position at least age_ms older than the last one, or -1 */
+static int history_at(const presence_hold_track_t *t, uint32_t age_ms) {
+    for (int i = 0; i < t->history_len; i++) {
+        if (t->history_ms[0] - t->history_ms[i] >= age_ms) return i;
+    }
+    return -1;
+}
+
+/* Moving like a person walks, see WALK_MM */
+static bool is_walking(const presence_hold_track_t *t) {
+    int a = history_at(t, STEP_MS), b = history_at(t, 2 * STEP_MS);
+    if (b < 0) return false;
+    int32_t x = t->history_x[0], y = t->history_y[0];
+    return dist2(x, y, t->history_x[a], t->history_y[a]) >= sq(STEP_MM) &&
+           dist2(t->history_x[a], t->history_y[a], t->history_x[b], t->history_y[b]) >= sq(STEP_MM) &&
+           dist2(x, y, t->history_x[b], t->history_y[b]) >= sq(WALK_MM);
+}
+
 /* The last movement was part of a jump */
 static bool just_jumped(const presence_hold_track_t *t) {
     return t->jumped && t->moved_ms - t->jump_ms <= JUMP_RECENT_MS;
 }
 
+/* Away from where they sat, and walked to get there */
+static bool walked_away(const presence_hold_track_t *t) {
+    return t->outside && t->walked && (int32_t)(t->walked_ms - t->outside_ms) >= -2 * STEP_MS;
+}
+
 /* The target stopped counting. Is the person still sitting there? */
 static bool still_there(const presence_hold_track_t *t) {
     if (!is_settled(t)) return false;
-    return just_jumped(t) || (!t->outside && !faster_than(t, WALK_SPEED_MM_S));
+    return just_jumped(t) || (!walked_away(t) && !faster_than(t, WALK_SPEED_MM_S));
+}
+
+/* This person walks: nobody sits in the seats they walk away from */
+static void vacate(presence_hold_t *h, const presence_hold_track_t *t) {
+    int before = history_at(t, 2 * STEP_MS);
+    for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
+        presence_hold_track_t *s = &h->tracks[i];
+        if (s->used && s->lost && s->dot == t->dot &&
+            anchor_dist2(s, t->history_x[0], t->history_y[0]) >
+            anchor_dist2(s, t->history_x[before], t->history_y[before])) s->vacant = true;
+    }
+}
+
+/* The person remembered as one dot is being seen as another one */
+static void relink(presence_hold_t *h, uint32_t dot, uint32_t new_dot) {
+    for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
+        if (h->tracks[i].used && h->tracks[i].lost && h->tracks[i].dot == dot) h->tracks[i].dot = new_dot;
+    }
+}
+
+/* Remember that the target came past here */
+static void add_to_path(presence_hold_track_t *t, int16_t x, int16_t y) {
+    if (t->path_len > PRESENCE_HOLD_PATH) return;
+    for (int i = 0; i < t->path_len; i++) {
+        if (dist2(x, y, t->path_x[i], t->path_y[i]) < sq(PATH_STEP_MM)) return;
+    }
+    if (t->path_len < PRESENCE_HOLD_PATH) {
+        t->path_x[t->path_len] = x;
+        t->path_y[t->path_len] = y;
+    }
+    t->path_len++;
+}
+
+/* The target went in a straight line from this seat to where it is now */
+static bool came_straight_from(const presence_hold_track_t *seat, const presence_hold_track_t *t) {
+    if (t->path_len > PRESENCE_HOLD_PATH) return false;
+    int32_t ax = seat->anchor_x16 / 16, ay = seat->anchor_y16 / 16;
+    int32_t bx = t->history_x[0] - ax, by = t->history_y[0] - ay;
+    int64_t len2 = dist2(bx, by, 0, 0);
+    for (int i = 0; i < t->path_len; i++) {
+        int32_t px = t->path_x[i] - ax, py = t->path_y[i] - ay;
+        int64_t along = (int64_t)px * bx + (int64_t)py * by;
+        int64_t across = (int64_t)px * by - (int64_t)py * bx;
+        if (along <= 0) {                   /* Still around the seat */
+            if (dist2(px, py, 0, 0) > sq(GOT_UP_RADIUS_MM)) return false;
+        } else if (along < len2) {
+            if (across * across > sq(PATH_WIDTH_MM) * len2) return false;
+        } else if (dist2(px, py, bx, by) > sq(PATH_WIDTH_MM)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The dot entered an interference zone, where the radar's dots go by themselves. If it came
+ * straight from the seat its person left last, don't believe that they left. */
+static void doubt_leaving(presence_hold_t *h, presence_hold_track_t *t, uint32_t now_ms) {
+    presence_hold_track_t *seat = NULL;
+    for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
+        presence_hold_track_t *s = &h->tracks[i];
+        if (!s->used || !s->lost || s->dot != t->dot) continue;
+        if (!seat || now_ms - s->seen_ms < now_ms - seat->seen_ms) seat = s;
+    }
+    if (seat && came_straight_from(seat, t)) {
+        seat->vacant = false;
+        /* Only once: a dot wandering in and out of the zone must not keep this up forever */
+        if (!t->drawn) seat->seen_ms = now_ms;
+    }
+}
+
+/* This person is still in view, and didn't walk since they sat there */
+static void refresh_seats(presence_hold_t *h, uint32_t dot, uint32_t now_ms) {
+    for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
+        presence_hold_track_t *t = &h->tracks[i];
+        if (t->used && t->lost && !t->vacant && t->dot == dot) t->seen_ms = now_ms;
+    }
 }
 
 static presence_hold_track_t *free_track(presence_hold_t *h, uint32_t now_ms) {
@@ -97,7 +208,8 @@ static presence_hold_track_t *free_track(presence_hold_t *h, uint32_t now_ms) {
 }
 
 /* The dot moved on from where somebody sat. Remember them (the dot went elsewhere without
- * them) or just their seat (they walked), and keep following the dot. */
+ * them) or just their seat (they walked), and keep following the dot: if it turns out to
+ * walk later on, vacate() corrects this. */
 static void split(presence_hold_t *h, presence_hold_track_t *t, bool vacant, uint32_t now_ms) {
     if (is_settled(t)) {
         presence_hold_track_t *seat = free_track(h, now_ms);
@@ -105,6 +217,8 @@ static void split(presence_hold_t *h, presence_hold_track_t *t, bool vacant, uin
         seat->lost = true;
         seat->vacant = vacant;
         seat->seen_ms = now_ms;
+        /* After a jump the dot isn't them any more, so it says nothing about them */
+        if (just_jumped(t)) t->dot = ++h->last_dot;
     }
     restart(t);
 }
@@ -156,6 +270,13 @@ static void follow_target(presence_hold_t *h, presence_hold_track_t *t,
         t->outside_ms = now_ms;
     }
 
+    if (is_settled(t) && !t->outside) {
+        t->path_len = 0;
+        t->drawn = false;
+    } else {
+        add_to_path(t, p->x, p->y);
+    }
+
     bool changed = t->counts != p->counts;
     if (changed) {
         t->counts = p->counts;
@@ -163,20 +284,32 @@ static void follow_target(presence_hold_t *h, presence_hold_track_t *t,
         t->born_x = p->x;
         t->born_y = p->y;
     }
+    bool watch = t->counts || (!p->interference && now_ms - t->counts_ms < DECIDE_MS);
+    if (watch && !just_jumped(t) && is_walking(t)) {
+        t->walked = true;
+        t->walked_ms = now_ms;
+        vacate(h, t);
+    }
     if (t->counts) {
         if (changed && !is_settled(t)) {
             restart(t);
         } else if (t->outside && now_ms - t->outside_ms >= LEAVE_MS) {
-            split(h, t, !just_jumped(t), now_ms);
+            split(h, t, walked_away(t) && !just_jumped(t), now_ms);
         }
+    } else if (changed && p->interference) {
+        /* Within LEAVE_MS after leaving the seat, or straight from it */
+        if (is_settled(t)) split(h, t, false, now_ms);
+        else doubt_leaving(h, t, now_ms);
+        t->drawn = true;
     } else if (is_settled(t)) {
         if (just_jumped(t) || (changed && still_there(t))) split(h, t, false, now_ms);
-        else if (now_ms - t->counts_ms >= DECIDE_MS) split(h, t, true, now_ms);
+        else if (now_ms - t->counts_ms >= DECIDE_MS) split(h, t, walked_away(t), now_ms);
     }
 }
 
 /* Is this visible target the person who sat there? */
-static void check_seat(presence_hold_track_t *seat, presence_hold_track_t *t, uint32_t now_ms) {
+static void check_seat(presence_hold_t *h, presence_hold_track_t *seat,
+                       presence_hold_track_t *t, uint32_t now_ms) {
     if (anchor_dist2(seat, t->history_x[0], t->history_y[0]) <= sq(STILL_RADIUS_MM)) {
         /* Back where they sat: carry on from there */
         uint32_t still_ms = seat->vacant ? SETTLE_MS - RESETTLE_MS : SETTLE_MS;
@@ -185,10 +318,12 @@ static void check_seat(presence_hold_track_t *seat, presence_hold_track_t *t, ui
         if (t->still_ms < still_ms) t->still_ms = still_ms;
         t->outside = false;
         seat->used = false;
+        relink(h, seat->dot, t->dot);
     } else if (anchor_dist2(seat, t->born_x, t->born_y) <= sq(GOT_UP_RADIUS_MM) &&
                now_ms - t->counts_ms >= GOT_UP_MS) {
-        /* Appeared next to the seat and is moving about: they got up */
-        seat->vacant = true;
+        /* Appeared next to the seat and stays away from it: it's them. When this dot walks,
+         * they got up. */
+        relink(h, seat->dot, t->dot);
     }
 }
 
@@ -218,7 +353,10 @@ void presence_hold_update(presence_hold_t *h, uint32_t now_ms,
     for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
         presence_hold_track_t *t = &h->tracks[i];
         unmatched[i] = t->used && !t->lost;
-        if (unmatched[i]) account_time(t, now_ms, dt_ms);
+        if (!unmatched[i]) continue;
+        account_time(t, now_ms, dt_ms);
+        /* Once they sit somewhere else, the old seat is on its way out */
+        if (t->counts && !is_settled(t) && !t->drawn) refresh_seats(h, t->dot, now_ms);
     }
 
     /* Match targets to visible tracks by position, closest pair first. The radar's own
@@ -263,6 +401,7 @@ void presence_hold_update(presence_hold_t *h, uint32_t now_ms,
         presence_hold_track_t *t = free_track(h, now_ms);
         memset(t, 0, sizeof(*t));
         t->used = true;
+        t->dot = ++h->last_dot;
         t->counts = targets[j].counts;
         t->counts_ms = now_ms;
         t->born_x = targets[j].x;
@@ -276,7 +415,7 @@ void presence_hold_update(presence_hold_t *h, uint32_t now_ms,
         presence_hold_track_t *seat = &h->tracks[i];
         for (int j = 0; j < PRESENCE_HOLD_MAX_TRACKS && seat->used && seat->lost; j++) {
             presence_hold_track_t *t = &h->tracks[j];
-            if (t->used && !t->lost && t->counts) check_seat(seat, t, now_ms);
+            if (t->used && !t->lost && t->counts) check_seat(h, seat, t, now_ms);
         }
     }
 }

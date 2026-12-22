@@ -29,7 +29,7 @@ static int count;
 static presence_hold_target_t last_points[3];
 static int last_count;
 static bool in_printer_zone(int16_t x, int16_t y);
-static bool printer_zone;
+static bool printer_zone, exclude_zone;
 static int failures;
 
 static double gauss(void) {
@@ -43,7 +43,7 @@ static void room_reset(uint16_t limit_s, uint32_t start_ms) {
     presence_hold_set_limit(&hold, limit_s);
     now_ms = start_ms;
     noise_mm = 40;
-    printer_zone = false;
+    printer_zone = exclude_zone = false;
     presence = false;
     count = last_count = 0;
 }
@@ -59,7 +59,8 @@ static void frame(void) {
         dots[i].ny = 0.8 * dots[i].ny + 0.6 * noise_mm * gauss();
         p[n].x = (int16_t)(dots[i].x + dots[i].nx);
         p[n].y = (int16_t)(dots[i].y + dots[i].ny);
-        p[n].counts = !(printer_zone && in_printer_zone(p[n].x, p[n].y));
+        p[n].interference = printer_zone && in_printer_zone(p[n].x, p[n].y);
+        p[n].counts = !p[n].interference && !(exclude_zone && in_printer_zone(p[n].x, p[n].y));
         n++;
     }
     /* The driver only calls back when something changed */
@@ -162,8 +163,63 @@ static void run_all(uint32_t start_ms) {
     printer_zone = true;
     enter(0, -1200, 1800); wait_s(60); walk(0, PRINTER_X, 1600, 1.0);
     s = clears_after(400);
+    /* The zone is entered 1 s before the walk ends */
+    check("dot drifts into the printer zone at walking pace: held", s > 205 && s < 211, s);
+
+    static const double slow[] = {0.2, 0.3, 0.4, 0.5};
+    for (int i = 0; i < 4; i++) {
+        room_reset(180, start_ms);
+        printer_zone = true;
+        enter(1, PRINTER_X, 1600);
+        enter(0, -1200, 1800); wait_s(60); walk(0, PRINTER_X - 100, 1700, slow[i]); wait_s(30);
+        leave_view(0);
+        check("dot drifts to the printer slowly, as recorded: held", presence_hold_active(&hold, now_ms), slow[i]);
+    }
+
+    room_reset(180, start_ms);
+    enter(0, -1200, 1800); wait_s(60); walk(0, 400, 1700, 0.4); leave_view(0);
+    s = clears_after(400);
+    check("dot drifts away slowly and is lost: held", near(s, 210), s);
+
+    room_reset(180, start_ms);
+    printer_zone = true;
+    enter(0, -1200, 1800); wait_s(60); walk(0, 460, 460, 1.0); walk(0, PRINTER_X, 1600, 3.0);
+    s = clears_after(400);
+    check("walks to the door, then the dot goes to the printer: clears after 30 s", s >= 28.5 && s <= 31.5, s);
+
+    room_reset(180, start_ms);
+    printer_zone = true;
+    enter(0, -1200, 1800); wait_s(60); walk(0, 3500, 1500, 1.0); leave_view(0);
+    s = clears_after(400);
+    check("walks through the printer zone and out the other side: clears after 30 s", near(s, 30), s);
+
+    room_reset(180, start_ms);
+    printer_zone = true;
+    enter(0, -1200, 1800); wait_s(60); walk(0, PRINTER_X, 1600, 1.0); wait_s(60);
+    walk(0, -1200, 1800, 1.0); walk(0, -200, 4500, 1.0); leave_view(0);
+    s = clears_after(400);
+    check("dot goes to the printer and back, then walks out: clears after 30 s", near(s, 30), s);
+
+    room_reset(180, start_ms);
+    printer_zone = true;
+    enter(0, -1200, 1800); wait_s(60);
+    for (int i = 0; i < 12; i++) {          /* Stays around the edge of the zone, for 5 minutes */
+        walk(0, 400, 1700, 0.8); wait_s(11);
+        walk(0, -120, 1700, 0.8); wait_s(2); walk(0, 400, 1700, 0.8); wait_s(9);
+    }
+    check("dot wanders in and out of the zone: hold still ends", !presence_hold_active(&hold, now_ms), presence);
+
+    room_reset(180, start_ms);
+    exclude_zone = true;
+    enter(0, -1200, 1800); wait_s(60); walk(0, PRINTER_X, 1600, 1.0);
+    s = clears_after(400);
     /* The zone is entered 1 s before the walk ends, and watched for up to 0.8 s */
-    check("walks into the printer zone: clears after 30 s, as before", s >= 28.5 && s <= 30.5, s);
+    check("walks into an exclude zone: clears after 30 s, as before", s >= 28.5 && s <= 30.5, s);
+
+    room_reset(180, start_ms);
+    enter(0, -1200, 1800); wait_s(60); walk(0, 1500, 2000, 0.4); walk(0, 0, 4500, 1.0); leave_view(0);
+    s = clears_after(400);
+    check("rolls away slowly, then walks out: clears after 30 s", near(s, 30), s);
 
     room_reset(180, start_ms);
     enter(0, -1200, 1800); wait_s(60); walk(0, 400, 1700, 3.0); wait_s(20); leave_view(0);
@@ -249,7 +305,7 @@ static void run_all(uint32_t start_ms) {
 static void run_burst(void) {
     room_reset(180, 5000);
     noise_mm = 0;
-    presence_hold_target_t p = {-1200, 1800, true};
+    presence_hold_target_t p = {-1200, 1800, true, false};
     for (int i = 0; i < 600; i++) {
         now_ms += 100;
         p.x = (int16_t)(-1200 + 20 * (i % 3));
@@ -280,6 +336,7 @@ static void run_random(void) {
                 p[j].x = (int16_t)(rand() % 6001 - 3000);
                 p[j].y = (int16_t)(rand() % 6001);
                 p[j].counts = rand() % 4 != 0;
+                p[j].interference = !p[j].counts && rand() % 2;
             }
             now_ms += (uint32_t)(rand() % 50 == 0 ? rand() % 100000 : rand() % 300);
             /* A target is known to be there until the update that removes it */

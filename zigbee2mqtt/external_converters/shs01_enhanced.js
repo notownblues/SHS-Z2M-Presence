@@ -134,6 +134,7 @@ const ATTR_MS_MOVING = 0xF001;
 const ATTR_MS_STATIC = 0xF002;
 const ATTR_MS_STILL_HOLD_ACTIVE = 0xF003;
 const ATTR_MS_LD2410_RAW = 0xF004;
+const ATTR_MS_STILL_HOLD_REMAINING = 0xF005;
 
 // Zone configuration storage (local to converter)
 let zoneConfig = {
@@ -342,6 +343,14 @@ const definition = {
                     const hold = d[ATTR_MS_STILL_HOLD_ACTIVE];
                     if (hold !== undefined) {
                         result.still_hold_active = (hold === true || hold === 1);
+                        // In case the last countdown report got lost
+                        if (!result.still_hold_active && meta.state?.still_hold_remaining) {
+                            result.still_hold_remaining = 0;
+                        }
+                    }
+                    const holdRemaining = d[ATTR_MS_STILL_HOLD_REMAINING];
+                    if (holdRemaining !== undefined) {
+                        result.still_hold_remaining = holdRemaining;
                     }
                     const raw = d[ATTR_MS_LD2410_RAW];
                     if (raw !== undefined) {
@@ -812,6 +821,9 @@ const definition = {
         // Diagnostics (firmware v1.4.0+), only updated while still_hold / ld2410_diagnostics is on
         exposes.binary('still_hold_active', ea.STATE, true, false)
             .withDescription('Presence is currently kept on by still_hold'),
+        exposes.numeric('still_hold_remaining', ea.STATE)
+            .withUnit('s')
+            .withDescription('Time left until still_hold gives up, updated every 5 s (0 = not holding). Presence then clears after occupancy_delay'),
         exposes.enum('ld2410_raw_state', ea.STATE, ['none', 'moving', 'static', 'both'])
             .withDescription('What the LD2410 sees by itself, before LD2450 filtering and cooldowns'),
         exposes.numeric('ld2410_raw_moving_energy', ea.STATE)

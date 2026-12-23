@@ -131,6 +131,12 @@ void presence_hold_update(presence_hold_t *h, uint32_t now_ms,
 bool presence_hold_active(presence_hold_t *h, uint32_t now_ms);
 
 /**
+ * How long presence_hold_active() stays true if the radar doesn't see anybody again, 0 when
+ * it is false. While somebody hidden has company it stays at the limit, see above.
+ */
+uint32_t presence_hold_remaining_ms(presence_hold_t *h, uint32_t now_ms);
+
+/**
  * True while every target that counts came straight out of an interference zone and hasn't
  * proved to be a person yet, by staying out for 5 s or going 1 m. The dot of a machine in
  * there slips out of the zone now and then, which must not turn presence on in an empty

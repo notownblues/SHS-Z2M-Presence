@@ -219,7 +219,48 @@ static void run_strays(uint16_t limit_s, uint32_t start_ms) {
     check("presence that is on, dot goes in and out of the zone: stays on", on, on);
 }
 
+static double left_s(void) {
+    return presence_hold_remaining_ms(&hold, now_ms) / 1000.0;
+}
+
+/* The time left, as shown in Zigbee2MQTT */
+static void run_remaining(uint32_t start_ms) {
+    room_reset(180, start_ms);
+    enter(0, -1200, 1800); wait_s(60);
+    check("time left: 0 with somebody in view", left_s() == 0, left_s());
+    leave_view(0); frame();
+    check("time left: the whole limit when they are lost", near(left_s(), 180), left_s());
+    wait_s(100);
+    check("time left: 80 s after 100 s", near(left_s(), 80), left_s());
+    enter(0, -1200, 1800); wait_s(5);
+    check("time left: 0 when seen again", left_s() == 0, left_s());
+    leave_view(0); frame();
+    check("time left: starts over at the next loss", near(left_s(), 180), left_s());
+    wait_s(178);
+    check("time left: almost over", left_s() > 0 && left_s() < 3, left_s());
+    wait_s(4);
+    check("time left: 0 afterwards", left_s() == 0, left_s());
+
+    room_reset(180, start_ms);
+    enter(0, -1200, 1800); wait_s(60); walk(0, -200, 4200, 1.0); leave_view(0); frame();
+    check("time left: 0 after walking out", left_s() == 0, left_s());
+
+    room_reset(180, start_ms);
+    enter(0, -1200, 1800); enter(1, 1200, 2500); wait_s(60); leave_view(0); wait_s(100);
+    check("time left: doesn't run while the other person is in view", near(left_s(), 180), left_s());
+    walk(1, 200, 4500, 1.0); leave_view(1); wait_s(50);
+    check("time left: runs once they are gone too", near(left_s(), 130), left_s());
+
+    room_reset(180, start_ms);
+    enter(0, -1200, 1800); wait_s(60); leave_view(0); wait_s(20);
+    presence_hold_set_limit(&hold, 60);
+    check("time left: follows a lower limit at once", near(left_s(), 40), left_s());
+    presence_hold_set_limit(&hold, 0);
+    check("time left: 0 when switched off", left_s() == 0, left_s());
+}
+
 static void run_all(uint32_t start_ms) {
+    run_remaining(start_ms);
     double s;
 
     run_strays(180, start_ms);
@@ -472,7 +513,7 @@ static void run_burst(void) {
 
 /* Random input must never break the promises that hold for any input */
 static void run_random(void) {
-    bool off_ok = true, bounded = true, started = false, stray_ok = true;
+    bool off_ok = true, bounded = true, started = false, stray_ok = true, left_ok = true;
     for (int round = 0; round < 300; round++) {
         uint16_t limit = (uint16_t)(rand() % 601);
         room_reset(limit, (uint32_t)rand() * 7u);
@@ -507,11 +548,19 @@ static void run_random(void) {
             if (limit == 0 && active) off_ok = false;
             if (!seen && active) started = true;
             if (active && n == 0 && now_ms - last_target >= limit * 1000u) bounded = false;
+            uint32_t left = presence_hold_remaining_ms(&hold, now_ms);
+            if ((left > 0) != active || left > limit * 1000u) left_ok = false;
+            if (left > 0 && n == 0) {       /* Exact, as long as nobody is seen again */
+                presence_hold_t copy = hold;
+                if (!presence_hold_active(&copy, now_ms + left - 1) ||
+                    presence_hold_active(&copy, now_ms + left)) left_ok = false;
+            }
         }
     }
     check("random input: never active when off", off_ok, 0);
     check("random input: never active before a target was seen", !started, 0);
     check("random input: never longer than the limit", bounded, 0);
+    check("random input: the time left is exact", left_ok, 0);
     check("random input: only dots from an interference zone wait, 5 s at most", stray_ok, 0);
 }
 

@@ -579,20 +579,27 @@ void presence_hold_update(presence_hold_t *h, uint32_t now_ms,
     }
 }
 
-bool presence_hold_active(presence_hold_t *h, uint32_t now_ms) {
-    if (h->limit_ms == 0) return false;
+uint32_t presence_hold_remaining_ms(presence_hold_t *h, uint32_t now_ms) {
+    if (h->limit_ms == 0) return 0;
     forget_expired(h, now_ms);
+    uint32_t longest = 0;
     for (int i = 0; i < PRESENCE_HOLD_MAX_TRACKS; i++) {
         const presence_hold_track_t *t = &h->tracks[i];
+        uint32_t left = 0;
         if (!t->used) continue;
         if (t->lost) {
-            if (!t->vacant) return true;
-            continue;
+            if (!t->vacant) left = h->limit_ms - (now_ms - t->seen_ms);
+        } else if (!t->counts && is_settled(t) && now_ms - t->counts_ms < DECIDE_MS) {
+            /* Just entered an ignored area, still deciding whether that was a jump */
+            left = h->limit_ms;
         }
-        /* Just entered an ignored area, still deciding whether that was a jump */
-        if (!t->counts && is_settled(t) && now_ms - t->counts_ms < DECIDE_MS) return true;
+        if (left > longest) longest = left;
     }
-    return false;
+    return longest;
+}
+
+bool presence_hold_active(presence_hold_t *h, uint32_t now_ms) {
+    return presence_hold_remaining_ms(h, now_ms) > 0;
 }
 
 bool presence_hold_only_strays(const presence_hold_t *h, uint32_t now_ms) {

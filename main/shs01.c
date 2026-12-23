@@ -120,6 +120,8 @@ static uint16_t shs_sens_st_0_10          = 5;  /* Matches threshold 50: 10 - (5
  * still. 0 = off. See presence_hold.h. The mutex guards shs_hold only. */
 static uint16_t shs_still_hold_sec        = 0;
 static bool     shs_still_hold_active     = false;  /* Presence is kept by the hold right now */
+static uint16_t shs_still_hold_remaining  = 0;      /* Last countdown value sent, in seconds */
+static bool     shs_hold_remaining_sent   = false;  /* ...or nothing sent yet since the start */
 static presence_hold_t shs_hold           = {0};
 static SemaphoreHandle_t shs_hold_mutex   = NULL;
 
@@ -158,6 +160,7 @@ static volatile bool shs_ota_active = false;  /* OTA download in progress - supp
 #define SHS_ZB_CONNECTIVITY_CHECK_MS  60000  /* Check connectivity every 60s */
 #define SHS_LD2410_RESYNC_MS          60000  /* Re-report LD2410 occupancy/moving/static every 60s */
 #define SHS_LD2410_RAW_INTERVAL_MS    5000   /* Report raw LD2410 readings every 5s in diagnostics mode */
+#define SHS_HOLD_REMAINING_INTERVAL_MS 5000  /* Report the time left every 5s during a still hold */
 
 /* Diagnostic counters for lock acquisition */
 static uint32_t shs_lock_success_count = 0;
@@ -848,12 +851,29 @@ static bool shs_hold_is_active(void) {
     return active;
 }
 
+/* Rounded up, so it only reaches 0 when the hold is over */
+static uint16_t shs_hold_remaining_sec(void) {
+    if (!shs_hold_mutex) return 0;
+    xSemaphoreTake(shs_hold_mutex, portMAX_DELAY);
+    uint32_t left_ms = presence_hold_remaining_ms(&shs_hold, (uint32_t)(esp_timer_get_time() / 1000));
+    xSemaphoreGive(shs_hold_mutex);
+    return (uint16_t)((left_ms + 999) / 1000);
+}
+
 static bool shs_hold_only_strays(void) {
     if (!shs_hold_mutex) return false;
     xSemaphoreTake(shs_hold_mutex, portMAX_DELAY);
     bool strays = presence_hold_only_strays(&shs_hold, (uint32_t)(esp_timer_get_time() / 1000));
     xSemaphoreGive(shs_hold_mutex);
     return strays;
+}
+
+static bool shs_hold_send_remaining(uint16_t seconds) {
+    if (!shs_zb_send_occ_attr(SHS_ATTR_OCC_STILL_HOLD_REMAINING, ESP_ZB_ZCL_ATTR_TYPE_U16,
+                              seconds, 2)) return false;
+    shs_still_hold_remaining = seconds;
+    shs_hold_remaining_sent = true;
+    return true;
 }
 
 /* ============================================================================
@@ -920,6 +940,22 @@ static void shs_on_state_change(const ld2410_state_t *state) {
     }
 
     uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+
+    /* Countdown of the hold. The first value is sent after 5 s, because most holds only
+     * bridge a second or two. The last one is 0. */
+    static bool was_holding = false;
+    static uint32_t last_remaining_ms = 0;
+    if (!holding) {
+        if (shs_still_hold_remaining != 0) shs_hold_send_remaining(0);
+    } else if (!was_holding) {
+        last_remaining_ms = now_ms;
+    } else {
+        uint32_t since_ms = now_ms - last_remaining_ms;
+        if (since_ms >= SHS_HOLD_REMAINING_INTERVAL_MS && shs_hold_send_remaining(shs_hold_remaining_sec())) {
+            last_remaining_ms = now_ms - since_ms % SHS_HOLD_REMAINING_INTERVAL_MS;
+        }
+    }
+    was_holding = holding;
 
     /* MOVING TARGET with optional cooldown */
     bool report_moving;
@@ -1013,6 +1049,8 @@ static void shs_on_state_change(const ld2410_state_t *state) {
         if (shs_still_hold_sec > 0) {
             shs_zb_send_occ_attr(SHS_ATTR_OCC_STILL_HOLD_ACTIVE, ESP_ZB_ZCL_ATTR_TYPE_BOOL,
                                  shs_still_hold_active, 1);
+            /* Once after a start: Z2M may still have a value from before it */
+            if (!shs_hold_remaining_sent && !holding) shs_hold_send_remaining(0);
         }
         ESP_LOGD(SHS_TAG, "LD2410 resync sent (occ=%d moving=%d static=%d)",
                  shs_occupancy_state, shs_moving_state, shs_static_state);
@@ -3152,6 +3190,8 @@ static void shs_zigbee_task(void *pvParameters) {
             ESP_ZB_ZCL_ATTR_TYPE_BOOL, ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY, &shs_still_hold_active);
         esp_zb_custom_cluster_add_custom_attr(occ, SHS_ATTR_OCC_LD2410_RAW,
             ESP_ZB_ZCL_ATTR_TYPE_U32, ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY, &shs_ld2410_raw_sample);
+        esp_zb_custom_cluster_add_custom_attr(occ, SHS_ATTR_OCC_STILL_HOLD_REMAINING,
+            ESP_ZB_ZCL_ATTR_TYPE_U16, ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY, &shs_still_hold_remaining);
 
         esp_zb_cluster_list_add_occupancy_sensing_cluster(cl, occ, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
 

@@ -70,12 +70,12 @@
 #define SHS_MODEL_IDENTIFIER            "\x10SHS-Z2M-Presence"
 
 /* Optional Basic metadata */
-#define SHS_BASIC_DATE_CODE             "2026-12-22"
-#define SHS_BASIC_SW_BUILD_ID           "v1.3.6"
+#define SHS_BASIC_DATE_CODE             "2026-12-23"
+#define SHS_BASIC_SW_BUILD_ID           "v1.3.7"
 
 /* Zigbee OTA (client on EP1). File version format: 0xMMmmpp00 - must match
  * SHS_BASIC_SW_BUILD_ID (tools/make_release.py checks this) and increase every release. */
-#define SHS_OTA_FILE_VERSION            0x01030600
+#define SHS_OTA_FILE_VERSION            0x01030700
 #define SHS_OTA_MANUFACTURER_CODE       0x131B      /* Espressif (esp-zigbee-sdk default) */
 #define SHS_OTA_IMAGE_TYPE              0x5301      /* Unique to SHS-Z2M-Presence */
 #define SHS_OTA_HW_VERSION              0x0001
@@ -174,6 +174,7 @@
 #define SHS_ATTR_OCC_LD2410_RAW         0xF004  /* uint32, raw LD2410 reading (diagnostics mode only):
                                                  * bits 0-1 moving/static, 8-15 moving energy,
                                                  * 16-23 static energy, 24-31 static distance in dm */
+#define SHS_ATTR_OCC_STILL_HOLD_REMAINING 0xF005 /* uint16, seconds until still hold gives up, 0 = not holding */
 
 /* Standard occupancy cluster attribute */
 #define SHS_ZCL_ATTR_OCC_PIR_OU_DELAY   0x0010

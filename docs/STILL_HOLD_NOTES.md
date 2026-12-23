@@ -1,8 +1,8 @@
 # Still Hold: engineering notes
 
-Written 2026-12-22, last updated for v1.3.6. For how to use the setting, see [Still Hold in the README](../README.md#still-hold).
+Written 2026-12-22, last updated for v1.3.7. For how to use the setting, see [Still Hold in the README](../README.md#still-hold).
 
-**Status:** v1.3.6 is the first public beta (pre-release `v1.3.6-beta`, offered through `ota/index-beta.json` on the `still-hold` branch). v1.3.2 to v1.3.5 were test builds. The plan is to release this as v1.4.0, which is why the README and the converters already say v1.4.0.
+**Status:** in public beta since v1.3.6. The current beta is v1.3.7 (pre-release `v1.3.7-beta`, offered through `ota/index-beta.json` on the `still-hold` branch). v1.3.2 to v1.3.5 were test builds. The plan is to release this as v1.4.0, which is why the README and the converters already say v1.4.0.
 
 ## The problem
 
@@ -63,6 +63,16 @@ The limits come from 26 minutes of recordings next to a running printer: 39 time
 
 The constants are at the top of `presence_hold.c`.
 
+### Countdown (v1.3.7)
+
+`presence_hold_remaining_ms()` returns how long the hold lasts if the LD2450 doesn't see anybody again. `shs_on_state_change()` reports it as `0xF005` in whole seconds, rounded up:
+
+- The first value goes out 5 s after the hold starts, then one every 5 s. In 17 hours on one sensor, 249 of 370 holds were shorter than 5 s, so those don't send a countdown.
+- It sends 0 when the hold ends, and once within the first minute after a start, because Zigbee2MQTT may still have a value from before it.
+- The converter also sets it to 0 when `still_hold_active` is off, in case the last report got lost. The sensor repeats `still_hold_active` every minute.
+
+A timer in Home Assistant that starts with `still_hold_active` isn't accurate. The `still_hold` time starts when the person was last known to be there, which can be well before `still_hold_active` turns on.
+
 ## Versions
 
 | Version | What changed | Why |
@@ -72,6 +82,7 @@ The constants are at the top of `presence_hold.c`.
 | v1.3.4 | Holds for slow drifts and for anything that goes straight into an interference zone | On a real sensor v1.3.3 still dropped presence 7 times in 35 minutes at a desk. The one drop with recorded positions was a 0.4 m/s drift to a printer |
 | v1.3.5 | Two-person rules | In simulation v1.3.4 forgot the seated person when the other one passed close by, or when they had been hidden for longer than `still_hold`. v1.3.4 never ran on a sensor |
 | v1.3.6 | A dot slipping out of an interference zone doesn't turn presence on right away | With v1.3.5 presence came on in an empty room, once in an hour of printing. The printer's dot had been outside its zone for 2.8 s |
+| v1.3.7 | `still_hold_remaining`. Presence works exactly as in v1.3.6 | To see how long presence will still be held |
 
 ## The restart bug in v1.3.2
 
@@ -99,14 +110,16 @@ cc -std=gnu11 -Wall -Wextra -I components/presence_hold/include \
    components/presence_hold/src/presence_hold.c test/host/test_presence_hold.c -lm -o /tmp/t && /tmp/t
 ```
 
-257 checks pass on v1.3.6, also with the address and undefined-behaviour sanitizers. The two-person tests fail on v1.3.4 and the new start tests fail without the v1.3.6 rule, as they should.
+318 checks pass on v1.3.7, also with the address and undefined-behaviour sanitizers. If the address sanitizer prints `DEADLYSIGNAL` forever, start the test with `setarch -R`. The two-person tests fail on v1.3.4 and the new start tests fail without the v1.3.6 rule, as they should.
 
 ### Other checks
 
 These tools use recordings from a home, so they aren't in this repository.
 
-| Check | Result for v1.3.6 |
+| Check | Result for v1.3.7 |
 |---|---|
+| `still_hold` on, against v1.3.6: the real callbacks, 300 random runs | Everything except the countdown identical, 155,865 Zigbee operations |
+| Countdown through the real callbacks | A 180 s hold sends 175, 170, ... 5, 0. Correct with failing Zigbee calls, after a Zigbee outage and when the millisecond counter wraps |
 | `still_hold` 0 against v1.3.1: the real `shs01.c` callbacks, 400 random runs, 1.6 million steps | All 1.3 million Zigbee operations identical |
 | The same callbacks in scenarios: walk out, lost, drift, two people, wrap of the millisecond counter, failing Zigbee calls | All pass |
 | Two people, one leaves, simulated in nine ways and at five passing distances | Held 99.2 to 100%. v1.3.4: between 0 and 10% in many of them |
@@ -119,7 +132,7 @@ These tools use recordings from a home, so they aren't in this repository.
 | Somebody walks in, or the dot jumps from the machine to somebody 2 m away | No delay |
 | When presence came on in all recordings, v1.3.5 against v1.3.6 | 17 times against 16 (the missing one was most likely a printer's dot). 12 came on at the same moment, 4 between 0.8 and 3.1 s later |
 | Leaving a simulated room, dot vanishes at the door | Wrongly held 100% at 0.5 m/s, 96% at 0.6 and 13% at 0.7. At 0.8 m/s and up 0% |
-| Firmware image in an emulator, with saved data of a paired v1.3.1 | No restarts. v1.3.2 does restart |
+| Firmware image in an emulator, with saved data of a paired v1.3.1 and v1.3.6 | No restarts. v1.3.2 does restart |
 | Converters (Zigbee2MQTT 1.x and 2.x), old and new firmware mixed | All pass |
 
 The thresholds were tuned on the same desk recordings that the replay uses, so those numbers are optimistic.
@@ -134,7 +147,9 @@ v1.3.5 on one sensor, first afternoon, `still_hold` 180, a 3D printer running in
 
 Since then v1.3.5 also runs on three more sensors, all with `still_hold` 300.
 
-Not tested yet: v1.3.6 on a sensor, an update over Zigbee (OTA) from any of these versions, two real people, more than one day.
+v1.3.6 was installed over Zigbee (OTA) from v1.3.5 on the first sensor. That took 72 minutes, the sensor kept its settings, and in the first 17 hours it didn't lose presence with somebody in the room, as far as known.
+
+Not tested yet: v1.3.7 on a sensor, an OTA update from v1.3.1, two real people on purpose.
 
 ## Tried and dropped
 
@@ -167,7 +182,8 @@ Showing refused writes in the converter and the add-on would be a useful improve
 - [x] Publish a beta
 - [ ] 2 to 3 days on the first sensor: no restarts, no presence lost while sitting, none left on after leaving
 - [ ] A few days on a second sensor in another room, including one of two people leaving
-- [ ] An OTA update from v1.3.5 and one from v1.3.1, using the beta index
+- [x] An OTA update from v1.3.5, using the beta index
+- [ ] One from v1.3.1
 - [ ] Set the version in `main/shs01.h` (`SHS_BASIC_SW_BUILD_ID` and `SHS_OTA_FILE_VERSION` 0x01040000)
 - [ ] Build, then `tools/make_release.py`
 - [ ] Merge, publish the release, update `ota/index.json` (this offers the update to everybody who uses the index)

@@ -261,6 +261,7 @@ Once properly configured, the sensor exposes the following entities in Zigbee2MQ
 | `static_target` | Static target detected by LD2410C |
 | `ld2450_target_count` | Number of active targets (0-3) |
 | `still_hold_active` | Presence is being kept on by [Still Hold](#still-hold) |
+| `still_hold_remaining` | Seconds until [Still Hold](#still-hold) gives up (0 = not holding) |
 | `ld2410_raw_state`, `ld2410_raw_*_energy`, `ld2410_raw_static_distance` | Raw LD2410C readings, only while `ld2410_diagnostics` is on |
 
 ### Zone Detection
@@ -373,7 +374,7 @@ It also makes `occupancy_ld2410` depend on the LD2450, which can lose people who
 
 ## Still Hold
 
-Since firmware v1.4.0, which is still in beta (v1.3.6, see [Beta versions](#beta-versions)). Off by default.
+Since firmware v1.4.0, which is still in beta (v1.3.7, see [Beta versions](#beta-versions)). Off by default.
 
 ### Why I Added It
 
@@ -414,11 +415,15 @@ If you enter the room through an Interference zone, `occupancy_ld2410` can come 
 
 ### Settings and Troubleshooting
 
-`still_hold` is saved on the sensor. While it is on, `still_hold_active` shows when presence is being held (`static_target` is on as well). It doesn't affect the LD2450 entities, so `occupancy_ld2450` and `ld2450_target_count` still react to a machine's target right away.
+`still_hold` is saved on the sensor. While it is on, `still_hold_active` shows when presence is being held (`static_target` is on as well).
+
+`still_hold_remaining` counts down the seconds that are left. It starts once a hold has lasted 5 seconds, because most of them are shorter than that, and updates every 5 seconds. It goes to 0 when the LD2450 sees you again or the time is up. If the time is up, presence clears `occupancy_delay` seconds later.
+
+Still Hold doesn't affect the LD2450 entities, so `occupancy_ld2450` and `ld2450_target_count` still react to a machine's target right away.
 
 To see what the LD2410C detects by itself, before the cross-check and cooldowns, turn on `ld2410_diagnostics`. It fills the `ld2410_raw_*` entities every 5 seconds and turns itself off when the sensor restarts.
 
-Zigbee attributes: `0x000B` (`still_hold`, uint16) and `0x000C` (`ld2410_diagnostics`, bool) on the Config cluster `0xFDCD`, endpoint 1; `0xF003` (`still_hold_active`, bool) and `0xF004` (raw reading, uint32) on the Occupancy cluster, endpoint 2.
+Zigbee attributes: `0x000B` (`still_hold`, uint16) and `0x000C` (`ld2410_diagnostics`, bool) on the Config cluster `0xFDCD`, endpoint 1; `0xF003` (`still_hold_active`, bool), `0xF004` (raw reading, uint32) and `0xF005` (`still_hold_remaining`, uint16) on the Occupancy cluster, endpoint 2.
 
 How it works inside, how it was tested and what I tried and dropped is in [docs/STILL_HOLD_NOTES.md](docs/STILL_HOLD_NOTES.md).
 

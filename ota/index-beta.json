@@ -1,17 +1,17 @@
 [
   {
-    "fileName": "SHS_Z2M_Presence_v1.3.6.ota",
-    "url": "https://github.com/notownblues/SHS-Z2M-Presence/releases/download/v1.3.6-beta/SHS_Z2M_Presence_v1.3.6.ota",
-    "fileVersion": 16975360,
-    "fileSize": 714878,
+    "fileName": "SHS_Z2M_Presence_v1.3.7.ota",
+    "url": "https://github.com/notownblues/SHS-Z2M-Presence/releases/download/v1.3.7-beta/SHS_Z2M_Presence_v1.3.7.ota",
+    "fileVersion": 16975616,
+    "fileSize": 715294,
     "manufacturerCode": 4891,
     "imageType": 21249,
-    "sha512": "fe0e2501fcf1f8f77ab3a3df3182b0b7208621ff9b3e52704d1ae8d8ecc3819c8e5dcaea85229dfcec7839c9a01d52cff89db9a17d36cf258a09edd65e9c074c",
-    "otaHeaderString": "SHS-Z2M-Presence v1.3.6",
+    "sha512": "b5dcba7fb6898ce9c95a97f6b43e7f28d0302893a2d506ba93408911f8111ce0ba4ba794ded7c8c347186d00091ba1e0699475ce61afb1da711e08a02733494b",
+    "otaHeaderString": "SHS-Z2M-Presence v1.3.7",
     "modelId": "SHS-Z2M-Presence",
     "manufacturerName": [
       "SmartHomeScene"
     ],
-    "releaseNotes": "Beta. Still Hold (off by default): keeps presence on for people who sit still, and stops a machine in an interference zone from turning it on in an empty room. Needs the converter from the v1.3.6-beta release."
+    "releaseNotes": "Beta. Adds still_hold_remaining, a countdown of how long Still Hold keeps presence on. Install the converter from the v1.3.7-beta release to see it. Still Hold is off by default."
   }
 ]
